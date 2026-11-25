@@ -364,8 +364,7 @@ impl CachedRedisStorage {
             batch_size,
         );
 
-        async_redis_storage
-            .load_script(BATCH_UPDATE_COUNTERS)
+        AsyncRedisStorage::load_script(&mut redis_conn_manager.clone(), BATCH_UPDATE_COUNTERS)
             .await?;
 
         Ok(Self {
