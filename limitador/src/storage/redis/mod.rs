@@ -1,6 +1,7 @@
 use ::redis::RedisError;
 use std::time::Duration;
 
+mod connection;
 mod counters_cache;
 mod redis_async;
 mod redis_cached;
@@ -14,6 +15,10 @@ pub const DEFAULT_RESPONSE_TIMEOUT_MS: u64 = 350;
 
 use crate::counter::Counter;
 use crate::storage::{Authorization, StorageErr};
+pub use connection::{
+    AsyncRedisConnection, AsyncRedisConnectionProvider, SyncRedisConnection,
+    SyncRedisConnectionProvider,
+};
 pub use redis_async::AsyncRedisStorage;
 pub use redis_cached::CachedRedisStorage;
 pub use redis_cached::CachedRedisStorageBuilder;
