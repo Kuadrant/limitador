@@ -472,7 +472,7 @@ impl Error for StorageErr {
 
 impl StorageErr {
     /// Construct a storage error with a message, source, and transient classification.
-    pub(crate) fn with_source(
+    pub fn with_source(
         message: impl Into<String>,
         source: impl Error + Send + Sync + 'static,
         transient: bool,
