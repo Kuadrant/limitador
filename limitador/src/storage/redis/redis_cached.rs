@@ -355,6 +355,9 @@ impl CachedRedisStorage {
         let async_redis_storage =
             AsyncRedisStorage::new_with_conn_manager(redis_conn_manager.clone()).await?;
 
+        AsyncRedisStorage::load_script(&mut redis_conn_manager.clone(), BATCH_UPDATE_COUNTERS)
+            .await?;
+
         let state = Arc::new(StorageState::default());
         spawn_flush_worker(
             redis_conn_manager.clone(),
@@ -363,9 +366,6 @@ impl CachedRedisStorage {
             partitioned,
             batch_size,
         );
-
-        AsyncRedisStorage::load_script(&mut redis_conn_manager.clone(), BATCH_UPDATE_COUNTERS)
-            .await?;
 
         Ok(Self {
             cached_counters: counters_cache,
