@@ -152,6 +152,12 @@ pub struct Batcher {
     limiter: Semaphore,
 }
 
+#[derive(Debug)]
+pub enum AddError {
+    Closed,
+    CounterChanged,
+}
+
 impl Batcher {
     fn new(period: Duration, max_cached_counters: usize) -> Self {
         Self {
@@ -164,7 +170,11 @@ impl Batcher {
         }
     }
 
-    pub async fn add(&self, counter: Counter, value: Arc<CachedCounterValue>) {
+    pub async fn add(
+        &self,
+        counter: Counter,
+        value: Arc<CachedCounterValue>,
+    ) -> Result<(), AddError> {
         let priority = value.requires_fast_flush(&self.interval);
         let capacity = self.limiter.acquire();
         tokio::pin!(capacity);
@@ -178,7 +188,10 @@ impl Batcher {
                 Entry::Occupied(needs_merge) => {
                     let arc = needs_merge.get();
                     if !Arc::ptr_eq(arc, &value) {
-                        arc.delta(&counter, value.pending_writes().unwrap());
+                        let pending = value
+                            .pending_writes()
+                            .map_err(|()| AddError::CounterChanged)?;
+                        arc.delta(&counter, pending);
                     }
                     break;
                 }
@@ -195,7 +208,7 @@ impl Batcher {
             // Keep the capacity future queued when an insertion wakes us.
             select! {
                 biased;
-                permit_result = &mut capacity => permit = Some(permit_result.unwrap()),
+                permit_result = &mut capacity => permit = Some(permit_result.map_err(|_| AddError::Closed)?),
                 _ = inserted => {}
             }
         }
@@ -203,6 +216,7 @@ impl Batcher {
             self.priority_flush.store(true, Ordering::Release);
         }
         self.notifier.notify_one();
+        Ok(())
     }
 
     pub async fn consume<F, Fut, T, E>(&self, max: usize, consumer: F) -> Result<T, E>
@@ -283,6 +297,10 @@ pub struct CountersCache {
 }
 
 impl CountersCache {
+    pub fn close(&self) {
+        self.batcher.limiter.close();
+    }
+
     pub fn get(&self, counter: &Counter) -> Option<Arc<CachedCounterValue>> {
         let option = self.cache.get(counter);
         if option.is_none() {
@@ -355,7 +373,7 @@ impl CountersCache {
         ))
     }
 
-    pub async fn increase_by(&self, counter: &Counter, delta: u64) {
+    pub async fn increase_by(&self, counter: &Counter, delta: u64) -> Result<(), AddError> {
         let val = self.cache.get_with_by_ref(counter, || {
             gauge!("cache_size").increment(1);
             if let Some(entry) = self.batcher.updates.get(counter) {
@@ -365,7 +383,7 @@ impl CountersCache {
             }
         });
         val.delta(counter, delta);
-        self.batcher.add(counter.clone(), val.clone()).await;
+        self.batcher.add(counter.clone(), val.clone()).await
     }
 }
 
@@ -595,7 +613,8 @@ mod tests {
                     first.clone(),
                     Arc::new(CachedCounterValue::load_from_authority_asap(&first, 1)),
                 )
-                .await;
+                .await
+                .unwrap();
             let second = test_counter(
                 10,
                 Some(std::collections::HashMap::from([(
@@ -624,7 +643,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            waiting.await;
+            waiting.await.unwrap();
             assert!(batcher.updates.contains_key(&second));
         }
 
@@ -664,11 +683,11 @@ mod tests {
             assert!(second.as_mut().poll(&mut cx).is_pending());
 
             drop(held);
-            first.await;
+            first.await.unwrap();
 
             assert_eq!(batcher.limiter.available_permits(), 0);
             assert!(second_woken.0.load(Ordering::Relaxed));
-            assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(())));
+            assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
             assert_eq!(batcher.updates.get(&counter).unwrap().hits(&counter), 5);
         }
 
@@ -697,8 +716,8 @@ mod tests {
                 assert!(batcher.updates.try_get(&counter).is_absent());
             }
             drop(capacity);
-            first.await;
-            second.await;
+            first.await.unwrap();
+            second.await.unwrap();
 
             assert_eq!(batcher.updates.len(), 1);
             assert_eq!(batcher.updates.get(&counter).unwrap().hits(&counter), 2);
@@ -731,7 +750,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let counter = test_counter(6, None);
                     let arc = Arc::new(CachedCounterValue::from_authority(&counter, 0));
-                    batcher.add(counter, arc).await;
+                    batcher.add(counter, arc).await.unwrap();
                 });
             }
             batcher
@@ -758,7 +777,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let counter = test_counter(6, None);
                     let arc = Arc::new(CachedCounterValue::from_authority(&counter, 0));
-                    batcher.add(counter, arc).await;
+                    batcher.add(counter, arc).await.unwrap();
                 });
             }
             batcher
@@ -781,7 +800,7 @@ mod tests {
             {
                 let counter = test_counter(6, None);
                 let arc = Arc::new(CachedCounterValue::from_authority(&counter, 0));
-                batcher.add(counter, arc).await;
+                batcher.add(counter, arc).await.unwrap();
             }
             batcher
                 .consume(1, |items| {
@@ -807,7 +826,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let counter = test_counter(6, None);
                     let arc = Arc::new(CachedCounterValue::load_from_authority_asap(&counter, 0));
-                    batcher.add(counter, arc).await;
+                    batcher.add(counter, arc).await.unwrap();
                 });
             }
             batcher
@@ -880,7 +899,7 @@ mod tests {
             0,
             SystemTime::now().add(Duration::from_secs(1)),
         );
-        cache.increase_by(&counter, increase_by).await;
+        cache.increase_by(&counter, increase_by).await.unwrap();
 
         assert_eq!(
             cache.get(&counter).map(|e| e.hits(&counter)).unwrap(),

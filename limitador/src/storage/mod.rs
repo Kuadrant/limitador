@@ -484,6 +484,14 @@ impl StorageErr {
         }
     }
 
+    pub(crate) fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            source: None,
+            transient: false,
+        }
+    }
+
     pub(crate) fn unsupported(msg: impl Into<String>) -> Self {
         Self {
             msg: msg.into(),

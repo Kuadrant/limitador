@@ -4,7 +4,7 @@ use crate::reservation::ReservationId;
 use crate::storage::keys::*;
 use crate::storage::local_reservations::{LocalReservationRegistry, ReservationRequest};
 use crate::storage::redis::counters_cache::{
-    CachedCounterValue, CountersCache, CountersCacheBuilder,
+    AddError, CachedCounterValue, CountersCache, CountersCacheBuilder,
 };
 use crate::storage::redis::redis_async::AsyncRedisStorage;
 use crate::storage::redis::scripts::BATCH_UPDATE_COUNTERS;
@@ -20,7 +20,7 @@ use redis::{ConnectionInfo, RedisError};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{error, info, info_span, warn, Instrument};
 
@@ -43,9 +43,11 @@ use tracing::{error, info, info_span, warn, Instrument};
 // - Introduce a mechanism to avoid going to Redis to fetch the same counter
 // multiple times when it is not cached.
 
+/// Operations return an error after a terminal flush-worker failure.
 pub struct CachedRedisStorage {
     cached_counters: Arc<CountersCache>,
     async_redis_storage: AsyncRedisStorage,
+    state: Arc<StorageState>,
     // Local-memory only, not shared across processes - see `LocalReservationRegistry`'s docs.
     // A starting point, matching the accuracy trade-offs this backend already makes for
     // counters themselves; not meant for production multi-replica deployments yet.
@@ -58,6 +60,7 @@ impl AsyncCounterStorage for CachedRedisStorage {
     // value live from Redis (see `check_reading_misses`).
     #[tracing::instrument(skip_all)]
     async fn is_within_limits(&self, counter: &Counter, delta: u64) -> Result<bool, StorageErr> {
+        self.state.check()?;
         let mut counter = counter.clone();
         Ok(matches!(
             self.check_reading_misses(std::slice::from_mut(&mut counter), delta)
@@ -73,8 +76,11 @@ impl AsyncCounterStorage for CachedRedisStorage {
     // increments applied through this method.
     #[tracing::instrument(skip_all)]
     async fn update_counter(&self, counter: &Counter, delta: u64) -> Result<(), StorageErr> {
-        self.cached_counters.increase_by(counter, delta).await;
-        Ok(())
+        self.state.check()?;
+        self.cached_counters
+            .increase_by(counter, delta)
+            .await
+            .map_err(|error| self.state.explain(error))
     }
 
     #[tracing::instrument(skip_all)]
@@ -83,6 +89,7 @@ impl AsyncCounterStorage for CachedRedisStorage {
         counters: &mut Vec<Counter>,
         delta: u64,
     ) -> Result<Authorization, StorageErr> {
+        self.state.check()?;
         self.check_reading_misses(counters, delta).await
     }
 
@@ -96,10 +103,14 @@ impl AsyncCounterStorage for CachedRedisStorage {
         counters: &mut Vec<Counter>,
         delta: u64,
     ) -> Result<Authorization, StorageErr> {
+        self.state.check()?;
         let auth = self.check_assuming_fresh_misses(counters, delta);
         if matches!(auth, Authorization::Ok) {
             for counter in counters.iter() {
-                self.cached_counters.increase_by(counter, delta).await;
+                self.cached_counters
+                    .increase_by(counter, delta)
+                    .await
+                    .map_err(|error| self.state.explain(error))?;
             }
         }
         Ok(auth)
@@ -110,16 +121,19 @@ impl AsyncCounterStorage for CachedRedisStorage {
         &self,
         limits: &HashSet<Arc<Limit>>,
     ) -> Result<HashSet<Counter>, StorageErr> {
+        self.state.check()?;
         self.async_redis_storage.get_counters(limits).await
     }
 
     #[tracing::instrument(skip_all)]
     async fn delete_counters(&self, limits: &HashSet<Arc<Limit>>) -> Result<(), StorageErr> {
+        self.state.check()?;
         self.async_redis_storage.delete_counters(limits).await
     }
 
     #[tracing::instrument(skip_all)]
     async fn clear(&self) -> Result<(), StorageErr> {
+        self.state.check()?;
         self.async_redis_storage.clear().await
     }
 
@@ -143,6 +157,7 @@ impl AsyncCounterStorage for CachedRedisStorage {
         hold_amount: u64,
         ttl: Duration,
     ) -> Result<Authorization, StorageErr> {
+        self.state.check()?;
         let now = SystemTime::now();
 
         let mut values_and_window_ttls: Vec<Option<(u64, Duration)>> = counters
@@ -196,6 +211,7 @@ impl AsyncCounterStorage for CachedRedisStorage {
         counters: &[Counter],
         reservation_id: &ReservationId,
     ) -> Result<bool, StorageErr> {
+        self.state.check()?;
         Ok(self.reservations.release(counters, reservation_id))
     }
 }
@@ -339,22 +355,14 @@ impl CachedRedisStorage {
         let async_redis_storage =
             AsyncRedisStorage::new_with_conn_manager(redis_conn_manager.clone()).await?;
 
-        {
-            let counters_cache_clone = counters_cache.clone();
-            let conn = redis_conn_manager.clone();
-            let p = Arc::clone(&partitioned);
-            tokio::spawn(async move {
-                loop {
-                    flush_batcher_and_update_counters(
-                        conn.clone(),
-                        counters_cache_clone.clone(),
-                        p.clone(),
-                        batch_size,
-                    )
-                    .await;
-                }
-            });
-        }
+        let state = Arc::new(StorageState::default());
+        spawn_flush_worker(
+            redis_conn_manager.clone(),
+            Arc::clone(&counters_cache),
+            Arc::clone(&state),
+            partitioned,
+            batch_size,
+        );
 
         AsyncRedisStorage::load_script(&mut redis_conn_manager.clone(), BATCH_UPDATE_COUNTERS)
             .await?;
@@ -362,6 +370,7 @@ impl CachedRedisStorage {
         Ok(Self {
             cached_counters: counters_cache,
             async_redis_storage,
+            state,
             reservations: LocalReservationRegistry::new(max_cached_counters as u64),
         })
     }
@@ -449,9 +458,17 @@ async fn update_counters<C: ConnectionLike>(
             Vec::with_capacity(counters_and_deltas.len());
 
         for (counter, value) in counters_and_deltas {
-            let (delta, last_value_from_redis) = value
-                .pending_writes_and_value()
-                .expect("State machine is wrong!");
+            let (delta, last_value_from_redis) = match value.pending_writes_and_value() {
+                Ok(pending) => pending,
+                Err(()) => {
+                    return Err((
+                        res,
+                        StorageErr::internal(
+                            "cached counter changed while collecting pending writes",
+                        ),
+                    ))
+                }
+            };
             if delta > 0 {
                 script_invocation.key(key_for_counter(&counter));
                 script_invocation.key(key_for_counters_of_limit(counter.limit()));
@@ -474,18 +491,21 @@ async fn update_counters<C: ConnectionLike>(
             }
         };
 
-        // We need to update the values and ttls returned by redis
-        let counters_range = 0..res.len();
-        let script_res_range = (0..script_res.len()).step_by(2);
+        let (results, remainder) = script_res.as_chunks::<2>();
+        if !remainder.is_empty() || results.len() != res.len() {
+            let error = RedisError::from((
+                redis::ErrorKind::UnexpectedReturnType,
+                "Redis batch script returned an unexpected number of values",
+            ));
+            return Err((res, error.into()));
+        }
 
-        for (i, j) in counters_range.zip(script_res_range) {
-            let (_, val, delta, expires_at) = &mut res[i];
-            *delta = u64::try_from(script_res[j])
-                .unwrap_or(0)
-                .saturating_sub(*val); // new value - previous one = remote writes
-            *val = u64::try_from(script_res[j]).unwrap_or(0); // update to value to newest
-            *expires_at =
-                UNIX_EPOCH + Duration::from_millis(u64::try_from(script_res[j + 1]).unwrap_or(0));
+        for ((_, val, delta, expires_at), &[remote_value, expiry_ms]) in res.iter_mut().zip(results)
+        {
+            let remote_value = u64::try_from(remote_value).unwrap_or(0);
+            *delta = remote_value.saturating_sub(*val);
+            *val = remote_value;
+            *expires_at = UNIX_EPOCH + Duration::from_millis(u64::try_from(expiry_ms).unwrap_or(0));
         }
         res
     };
@@ -500,7 +520,7 @@ async fn flush_batcher_and_update_counters<C: ConnectionLike>(
     cached_counters: Arc<CountersCache>,
     partitioned: Arc<AtomicBool>,
     batch_size: usize,
-) {
+) -> Result<(), StorageErr> {
     let updated_counters = cached_counters
         .batcher()
         .consume(batch_size, |counters| {
@@ -539,12 +559,103 @@ async fn flush_batcher_and_update_counters<C: ConnectionLike>(
             } else {
                 Err(err)
             }
-        })
-        .expect("Unrecoverable Redis error!");
+        })?;
 
     for (counter, new_value, remote_deltas, ttl) in updated_counters {
         cached_counters.apply_remote_delta(counter, new_value, remote_deltas, ttl);
     }
+    Ok(())
+}
+
+#[derive(Default)]
+struct StorageState {
+    failure: OnceLock<Arc<StorageErr>>,
+}
+
+impl StorageState {
+    fn stop(&self, cause: StorageErr, counters: &CountersCache) {
+        let _ = self.failure.set(Arc::new(cause));
+        counters.close();
+    }
+
+    fn explain(&self, error: AddError) -> StorageErr {
+        match error {
+            AddError::Closed => self.check().err().unwrap_or_else(|| {
+                StorageErr::internal(
+                    "cached counter queue closed without a recorded storage failure",
+                )
+            }),
+            AddError::CounterChanged => {
+                StorageErr::internal("cached counter changed while collecting pending writes")
+            }
+        }
+    }
+
+    fn check(&self) -> Result<(), StorageErr> {
+        match self.failure.get() {
+            Some(error) => Err(StorageErr::with_source(
+                "cached Redis worker failed",
+                Arc::clone(error),
+                false,
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+struct WorkerFailureGuard {
+    state: Arc<StorageState>,
+    counters: Arc<CountersCache>,
+    cause: Option<StorageErr>,
+}
+
+impl WorkerFailureGuard {
+    fn fail(&mut self, cause: StorageErr) {
+        self.cause = Some(cause);
+    }
+}
+
+impl Drop for WorkerFailureGuard {
+    fn drop(&mut self) {
+        let cause = self
+            .cause
+            .take()
+            .unwrap_or_else(|| StorageErr::internal("cached Redis worker terminated unexpectedly"));
+        self.state.stop(cause, &self.counters);
+    }
+}
+
+fn spawn_flush_worker<C>(
+    connection: C,
+    cached_counters: Arc<CountersCache>,
+    state: Arc<StorageState>,
+    partitioned: Arc<AtomicBool>,
+    batch_size: usize,
+) -> tokio::task::JoinHandle<()>
+where
+    C: ConnectionLike + Clone + Send + 'static,
+{
+    let mut guard = WorkerFailureGuard {
+        state,
+        counters: Arc::clone(&cached_counters),
+        cause: None,
+    };
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = flush_batcher_and_update_counters(
+                connection.clone(),
+                Arc::clone(&cached_counters),
+                Arc::clone(&partitioned),
+                batch_size,
+            )
+            .await
+            {
+                error!("Cached Redis worker stopped: {error}");
+                guard.fail(error);
+                return;
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -715,7 +826,8 @@ mod tests {
                 counter.clone(),
                 Arc::new(CachedCounterValue::load_from_authority_asap(&counter, 2)),
             )
-            .await;
+            .await
+            .unwrap();
 
         let cached_counters: Arc<CountersCache> = Arc::new(cache);
         let partitioned = Arc::new(AtomicBool::new(false));
@@ -725,7 +837,8 @@ mod tests {
         }
 
         flush_batcher_and_update_counters(mock_client, cached_counters.clone(), partitioned, 100)
-            .await;
+            .await
+            .unwrap();
 
         let c = cached_counters.get(&counter).unwrap();
         assert_eq!(c.hits(&counter), 8);
@@ -765,7 +878,7 @@ mod tests {
         let cache = CountersCacheBuilder::new().build(Duration::from_millis(10));
         let value = Arc::new(CachedCounterValue::from_authority(&counter, 2));
         value.delta(&counter, 3);
-        cache.batcher().add(counter.clone(), value).await;
+        cache.batcher().add(counter.clone(), value).await.unwrap();
 
         let cached_counters: Arc<CountersCache> = Arc::new(cache);
         let partitioned = Arc::new(AtomicBool::new(false));
@@ -775,7 +888,8 @@ mod tests {
         }
 
         flush_batcher_and_update_counters(mock_client, cached_counters.clone(), partitioned, 100)
-            .await;
+            .await
+            .unwrap();
 
         let c = cached_counters.get(&counter).unwrap();
         assert_eq!(c.hits(&counter), 5);
@@ -973,5 +1087,332 @@ mod tests {
             .await
             .unwrap();
         assert!(!released, "nothing should have been held to release");
+    }
+    mod worker_failure {
+        use super::*;
+        use crate::storage::local_reservations::LocalReservationRegistry;
+        use crate::storage::redis::redis_cached::{spawn_flush_worker, StorageState};
+        use crate::storage::redis::{AsyncRedisConnection, AsyncRedisConnectionProvider};
+        use crate::storage::StorageErr;
+        use redis::aio::ConnectionLike;
+        use redis::{Pipeline, RedisFuture};
+        use std::error::Error;
+        use std::future::Future;
+        use std::task::Poll;
+
+        #[async_trait::async_trait]
+        impl AsyncRedisConnectionProvider for MockRedisConnection {
+            async fn acquire(&self) -> Result<AsyncRedisConnection<'_>, StorageErr> {
+                Ok(AsyncRedisConnection::new(self.clone()))
+            }
+        }
+
+        struct StopDuringAcquire {
+            state: Arc<StorageState>,
+            counters: Arc<CountersCache>,
+            connection: MockRedisConnection,
+        }
+
+        #[async_trait::async_trait]
+        impl AsyncRedisConnectionProvider for StopDuringAcquire {
+            async fn acquire(&self) -> Result<AsyncRedisConnection<'_>, StorageErr> {
+                self.state.stop(
+                    StorageErr::internal("flush worker stopped during acquisition"),
+                    &self.counters,
+                );
+                Ok(AsyncRedisConnection::new(self.connection.clone()))
+            }
+        }
+
+        fn storage_stopping_during_acquire(reply: Result<Value, RedisError>) -> CachedRedisStorage {
+            let cached_counters =
+                Arc::new(CountersCacheBuilder::new().build(Duration::from_secs(60)));
+            let state = Arc::new(StorageState::default());
+            let provider = StopDuringAcquire {
+                state: Arc::clone(&state),
+                counters: Arc::clone(&cached_counters),
+                connection: MockRedisConnection::new(vec![MockCmd::new(
+                    redis::cmd("FLUSHDB"),
+                    reply,
+                )]),
+            };
+            CachedRedisStorage {
+                cached_counters,
+                async_redis_storage: AsyncRedisStorage::from_provider(Arc::new(provider)),
+                state,
+                reservations: LocalReservationRegistry::new(1),
+            }
+        }
+
+        #[tokio::test]
+        async fn in_flight_success_survives_worker_failure() {
+            let storage = storage_stopping_during_acquire(Ok(Value::Okay));
+            storage.clear().await.unwrap();
+            assert!(storage.clear().await.is_err());
+        }
+
+        #[tokio::test]
+        async fn in_flight_redis_error_retains_its_cause_and_classification() {
+            let storage = storage_stopping_during_acquire(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "independent Redis timeout",
+            )
+            .into()));
+            let error = storage.clear().await.unwrap_err();
+            assert!(error.is_transient());
+            let source = error
+                .source()
+                .unwrap()
+                .downcast_ref::<RedisError>()
+                .unwrap();
+            assert!(source.is_timeout());
+            assert!(source.to_string().contains("independent Redis timeout"));
+            assert!(storage.state.check().is_err());
+        }
+
+        fn root_cause<'a>(mut error: &'a (dyn Error + 'static)) -> &'a (dyn Error + 'static) {
+            while let Some(source) = error.source() {
+                error = source;
+            }
+            error
+        }
+
+        async fn assert_worker_failure(
+            start_worker: impl FnOnce(
+                Arc<CountersCache>,
+                Arc<StorageState>,
+            ) -> tokio::task::JoinHandle<()>,
+        ) -> (StorageErr, Result<(), tokio::task::JoinError>) {
+            let storage = CachedRedisStorage {
+                cached_counters: Arc::new(
+                    CountersCacheBuilder::new()
+                        .max_cached_counters(1)
+                        .build(Duration::from_secs(60)),
+                ),
+                async_redis_storage: AsyncRedisStorage::from_provider(Arc::new(
+                    MockRedisConnection::new(vec![]),
+                )),
+                state: Arc::new(StorageState::default()),
+                reservations: LocalReservationRegistry::new(1),
+            };
+            let first = counter("failed_worker", 10);
+            storage.update_counter(&first, 1).await.unwrap();
+            let original_value = storage.cached_counters.get(&first).unwrap();
+            let next = counter("blocked_update", 10);
+            let mut waiting = std::pin::pin!(storage.update_counter(&next, 1));
+            std::future::poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            let worker = start_worker(
+                Arc::clone(&storage.cached_counters),
+                Arc::clone(&storage.state),
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(1), worker)
+                .await
+                .expect("worker must stop");
+            let error = tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .expect("blocked producer must wake")
+                .unwrap_err();
+            assert!(!error.is_transient());
+            assert!(storage.update_counter(&first, 1).await.is_err());
+            assert_eq!(original_value.hits(&first), 1);
+            assert!(storage.is_within_limits(&first, 1).await.is_err());
+            assert!(storage.check(&mut vec![first.clone()], 1).await.is_err());
+            assert!(storage
+                .check_and_update(&mut vec![first.clone()], 1)
+                .await
+                .is_err());
+            assert!(storage.get_counters(&HashSet::new()).await.is_err());
+            assert!(storage.delete_counters(&HashSet::new()).await.is_err());
+            assert!(storage.clear().await.is_err());
+            assert!(storage
+                .reserve(
+                    &mut vec![first.clone()],
+                    &ReservationId::new(),
+                    1,
+                    1,
+                    Duration::from_secs(1)
+                )
+                .await
+                .is_err());
+            assert!(storage
+                .release_reservation(&[first], &ReservationId::new())
+                .await
+                .is_err());
+            (error, outcome)
+        }
+
+        #[tokio::test]
+        async fn terminal_flush_error_wakes_producers_and_preserves_cause() {
+            let counter = counter("failed_worker", 10);
+            let connection = MockRedisConnection::new(vec![MockCmd::new::<&mut Cmd, Value>(
+                redis::cmd("EVALSHA")
+                    .arg("4ea27f5b6faf30153f9e26e4d685d40435f3cc1d")
+                    .arg(2)
+                    .arg(key_for_counter(&counter))
+                    .arg(key_for_counters_of_limit(counter.limit()))
+                    .arg(60)
+                    .arg(1),
+                Err(RedisError::from((
+                    ErrorKind::Client,
+                    "permanent flush failure",
+                ))),
+            )]);
+            let (error, outcome) = assert_worker_failure(|cache, state| {
+                spawn_flush_worker(
+                    connection,
+                    cache,
+                    state,
+                    Arc::new(AtomicBool::new(false)),
+                    1,
+                )
+            })
+            .await;
+            outcome.unwrap();
+            let cause = root_cause(&error).downcast_ref::<RedisError>().unwrap();
+            assert!(cause.to_string().contains("permanent flush failure"));
+        }
+
+        #[tokio::test]
+        async fn malformed_batch_reply_stops_worker_and_wakes_producers() {
+            let counter = counter("failed_worker", 10);
+            for reply_len in [0, 1, 3, 4] {
+                let connection = MockRedisConnection::new(vec![MockCmd::new(
+                    redis::cmd("EVALSHA")
+                        .arg("4ea27f5b6faf30153f9e26e4d685d40435f3cc1d")
+                        .arg(2)
+                        .arg(key_for_counter(&counter))
+                        .arg(key_for_counters_of_limit(counter.limit()))
+                        .arg(60)
+                        .arg(1),
+                    Ok(Value::Array(vec![Value::Int(1); reply_len])),
+                )]);
+                let (error, outcome) = assert_worker_failure(|cache, state| {
+                    spawn_flush_worker(
+                        connection,
+                        cache,
+                        state,
+                        Arc::new(AtomicBool::new(false)),
+                        1,
+                    )
+                })
+                .await;
+                outcome.unwrap();
+                let cause = root_cause(&error).downcast_ref::<RedisError>().unwrap();
+                assert_eq!(cause.kind(), ErrorKind::UnexpectedReturnType);
+            }
+        }
+
+        #[tokio::test]
+        async fn transient_flush_error_retries_without_failing_storage() {
+            let counter = counter("transient_worker", 10);
+            let cache = Arc::new(CountersCacheBuilder::new().build(Duration::from_secs(60)));
+            cache.increase_by(&counter, 1).await.unwrap();
+            let command = || {
+                let mut command = redis::cmd("EVALSHA");
+                command
+                    .arg("4ea27f5b6faf30153f9e26e4d685d40435f3cc1d")
+                    .arg(2)
+                    .arg(key_for_counter(&counter))
+                    .arg(key_for_counters_of_limit(counter.limit()))
+                    .arg(60)
+                    .arg(1);
+                command
+            };
+            let expires_at = SystemTime::now()
+                .add(Duration::from_secs(30))
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            let connection = MockRedisConnection::new(vec![
+                MockCmd::new(
+                    command(),
+                    Err::<Value, _>(
+                        io::Error::new(io::ErrorKind::TimedOut, "temporary write failure").into(),
+                    ),
+                ),
+                MockCmd::new(command(), Ok(vec![Value::Int(8), Value::Int(expires_at)])),
+            ]);
+            let partitioned = Arc::new(AtomicBool::new(false));
+            let state = Arc::new(StorageState::default());
+            let worker = spawn_flush_worker(
+                connection,
+                Arc::clone(&cache),
+                Arc::clone(&state),
+                Arc::clone(&partitioned),
+                1,
+            );
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    state.check().unwrap();
+                    if cache.get(&counter).unwrap().hits(&counter) == 8 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("worker should retry and reconcile Redis usage");
+            assert!(!partitioned.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(cache.get(&counter).unwrap().pending_writes(), Ok(0));
+            worker.abort();
+            assert!(worker.await.unwrap_err().is_cancelled());
+        }
+
+        #[derive(Clone)]
+        struct PanickingConnection;
+
+        impl ConnectionLike for PanickingConnection {
+            fn req_packed_command<'a>(&'a mut self, _: &'a Cmd) -> RedisFuture<'a, Value> {
+                panic!("simulated worker panic")
+            }
+            fn req_packed_commands<'a>(
+                &'a mut self,
+                _: &'a Pipeline,
+                _: usize,
+                _: usize,
+            ) -> RedisFuture<'a, Vec<Value>> {
+                panic!("simulated worker panic")
+            }
+            fn get_db(&self) -> i64 {
+                0
+            }
+        }
+
+        #[tokio::test]
+        async fn unexpected_worker_panic_wakes_producers() {
+            let (_error, outcome) = assert_worker_failure(|cache, state| {
+                spawn_flush_worker(
+                    PanickingConnection,
+                    cache,
+                    state,
+                    Arc::new(AtomicBool::new(false)),
+                    1,
+                )
+            })
+            .await;
+            assert!(outcome.unwrap_err().is_panic());
+        }
+
+        #[tokio::test]
+        async fn abort_before_first_poll_wakes_producers() {
+            let (_error, outcome) = assert_worker_failure(|cache, state| {
+                let worker = spawn_flush_worker(
+                    MockRedisConnection::new(vec![]),
+                    cache,
+                    state,
+                    Arc::new(AtomicBool::new(false)),
+                    1,
+                );
+                worker.abort();
+                worker
+            })
+            .await;
+            assert!(outcome.unwrap_err().is_cancelled());
+        }
     }
 }
