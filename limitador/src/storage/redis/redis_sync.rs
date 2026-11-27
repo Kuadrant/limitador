@@ -1,6 +1,6 @@
 extern crate redis;
 
-use self::redis::{Commands, ConnectionInfo, ConnectionLike, IntoConnectionInfo, RedisError};
+use self::redis::{Commands, ConnectionLike};
 use crate::counter::Counter;
 use crate::limit::Limit;
 use crate::reservation::ReservationId;
@@ -13,9 +13,6 @@ use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:6379";
-const MAX_REDIS_CONNS: u32 = 20; // TODO: make it configurable
 
 // Note: this implementation does no guarantee exact limits. Ensuring that we
 // never go over the limits would hurt performance. This implementation
@@ -267,23 +264,6 @@ impl RedisStorage {
 
         Ok(is_limited(counters, delta, script_res))
     }
-
-    pub fn new(redis_url: &str) -> Result<Self, String> {
-        let conn_manager = match RedisConnectionManager::new(redis_url) {
-            Ok(conn_manager) => conn_manager,
-            Err(err) => {
-                return Err(err.to_string());
-            }
-        };
-        match Pool::builder()
-            .connection_timeout(Duration::from_secs(3))
-            .max_size(MAX_REDIS_CONNS)
-            .build(conn_manager)
-        {
-            Ok(conn_pool) => Ok(Self::from_provider(Arc::new(conn_pool))),
-            Err(err) => Err(err.to_string()),
-        }
-    }
 }
 
 impl<M> SyncRedisConnectionProvider for Pool<M>
@@ -292,49 +272,6 @@ where
 {
     fn acquire(&self) -> Result<SyncRedisConnection<'_>, StorageErr> {
         Ok(SyncRedisConnection::new(self.get()?))
-    }
-}
-
-// The RedisConnectionManager is very similar to the one found in the r2d2_redis
-// crate. That crate has not been updated in a long time and depends on an old
-// version of the Redis crate. That's why I decided not to import it.
-
-#[derive(Debug)]
-pub struct RedisConnectionManager {
-    connection_info: ConnectionInfo,
-}
-
-impl RedisConnectionManager {
-    pub fn new<T: IntoConnectionInfo>(params: T) -> Result<Self, RedisError> {
-        Ok(Self {
-            connection_info: params.into_connection_info()?,
-        })
-    }
-}
-
-impl ManageConnection for RedisConnectionManager {
-    type Connection = redis::Connection;
-    type Error = RedisError;
-
-    fn connect(&self) -> Result<Self::Connection, Self::Error> {
-        match redis::Client::open(self.connection_info.clone()) {
-            Ok(client) => client.get_connection(),
-            Err(err) => Err(err),
-        }
-    }
-
-    fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
-        redis::cmd("PING").query(conn)
-    }
-
-    fn has_broken(&self, conn: &mut Self::Connection) -> bool {
-        !conn.is_open()
-    }
-}
-
-impl Default for RedisStorage {
-    fn default() -> Self {
-        Self::new(DEFAULT_REDIS_URL).unwrap()
     }
 }
 
@@ -349,6 +286,10 @@ impl From<::r2d2::Error> for StorageErr {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/blocking_redis.rs"]
+mod blocking_redis;
+
+#[cfg(test)]
 mod test {
     use crate::counter::Counter;
     use crate::limit::{Context, Expression, Limit};
@@ -360,6 +301,10 @@ mod test {
     use serial_test::serial;
     use std::sync::Arc;
     use std::time::Duration;
+
+    fn test_storage() -> RedisStorage {
+        RedisStorage::from_provider(Arc::new(super::blocking_redis::pool()))
+    }
 
     fn counter(namespace: &str, max_value: u64) -> Counter {
         let limit = Arc::new(Limit::new(
@@ -467,7 +412,7 @@ mod test {
     #[test]
     #[serial]
     fn reserve_then_update_counter_does_not_extend_the_ttl() {
-        let storage = RedisStorage::default();
+        let storage = test_storage();
         storage.clear().unwrap();
 
         let namespace = "reserve_then_update_ttl_test";
@@ -518,7 +463,7 @@ mod test {
     #[test]
     #[serial]
     fn reserve_with_hold_amount_zero_creates_no_entry() {
-        let storage = RedisStorage::default();
+        let storage = test_storage();
         storage.clear().unwrap();
         let mut counters = vec![counter("reserve_hold_zero_test", 10)];
         let reservation_id = ReservationId::new();
@@ -551,7 +496,7 @@ mod test {
     #[test]
     #[serial]
     fn reserve_with_check_amount_zero_creates_no_reservation_entry() {
-        let storage = RedisStorage::default();
+        let storage = test_storage();
         storage.clear().unwrap();
         let mut counters = vec![counter("reserve_check_zero_test", 10)];
         let reservation_id = ReservationId::new();
@@ -584,7 +529,7 @@ mod test {
     #[test]
     #[serial]
     fn remaining_reflects_hold_amount_not_check_amount() {
-        let storage = RedisStorage::default();
+        let storage = test_storage();
         storage.clear().unwrap();
         // max_value=1000, requesting/checking 500 but policy (e.g. max_fraction) clamps
         // the actual hold down to 100.
@@ -619,32 +564,5 @@ mod test {
             )
             .unwrap();
         assert!(matches!(auth2, Authorization::Ok));
-    }
-
-    #[test]
-    fn errs_on_bad_url() {
-        let result = RedisStorage::new("cassandra://127.0.0.1:6379");
-        assert!(result.is_err());
-        assert_eq!(
-            result.err().unwrap(),
-            "Redis URL did not parse - InvalidClientConfig".to_string()
-        )
-    }
-
-    #[test]
-    fn errs_on_connection_issue() {
-        // this used to panic! And I really don't see how to bubble the redis error back up:
-        // r2d2 consumes it
-        // RedisError are not publicly constructable
-        // So using String as error type… sad
-        let result = RedisStorage::new("redis://127.0.0.1:21");
-        assert!(result.is_err());
-        assert!(result.err().unwrap().contains("Connection refused"));
-    }
-
-    #[test]
-    #[ignore]
-    fn create_storage_with_custom_url() {
-        let _r = RedisStorage::new("redis://127.0.0.1:6379");
     }
 }

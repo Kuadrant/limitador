@@ -27,8 +27,8 @@ use limitador::limit::{Expression, Limit};
 use limitador::reservation::ReservationLimits;
 use limitador::storage::disk::DiskStorage;
 use limitador::storage::redis::{
-    AsyncRedisStorage, CachedRedisStorage, CachedRedisStorageBuilder, DEFAULT_BATCH_SIZE,
-    DEFAULT_FLUSHING_PERIOD_SEC, DEFAULT_MAX_CACHED_COUNTERS, DEFAULT_RESPONSE_TIMEOUT_MS,
+    AsyncRedisStorage, CachedRedisStorage, DEFAULT_BATCH_SIZE, DEFAULT_FLUSHING_PERIOD_SEC,
+    DEFAULT_MAX_CACHED_COUNTERS, DEFAULT_RESPONSE_TIMEOUT_MS,
 };
 #[cfg(feature = "distributed_storage")]
 use limitador::storage::DistributedInMemoryStorage;
@@ -123,42 +123,55 @@ impl Limiter {
     }
 
     async fn storage_using_redis(cfg: RedisStorageConfiguration) -> AsyncStorage {
-        let counters: Box<dyn AsyncCounterStorage> = if let Some(cache) = &cfg.cache {
-            Box::new(Self::storage_using_redis_and_local_cache(&cfg.url, cache).await)
-        } else {
-            // Let's use the async impl. This could be configurable if needed.
-            Box::new(Self::storage_using_async_redis(&cfg.url).await)
-        };
+        let counters = Self::redis_counter_storage(&cfg)
+            .await
+            .unwrap_or_else(|err| {
+                let redacted_redis_url = redacted_url(cfg.url);
+                eprintln!("Failed to connect to Redis at {redacted_redis_url}: {err}");
+                process::exit(1)
+            });
         AsyncStorage::with_counter_storage(counters)
     }
 
-    async fn storage_using_async_redis(redis_url: &str) -> AsyncRedisStorage {
-        AsyncRedisStorage::new(redis_url)
-            .await
-            .unwrap_or_else(|err| {
-                let redacted_redis_url = redacted_url(String::from(redis_url));
-                eprintln!("Failed to connect to Redis at {redacted_redis_url}: {err}");
-                process::exit(1)
-            })
+    async fn redis_counter_storage(
+        cfg: &RedisStorageConfiguration,
+    ) -> Result<Box<dyn AsyncCounterStorage>, limitador::storage::StorageErr> {
+        let provider = Arc::new(Self::connect_redis(cfg).await?);
+        if let Some(cache) = &cfg.cache {
+            let storage = CachedRedisStorage::builder_with_provider(provider)
+                .batch_size(cache.batch_size)
+                .flushing_period(Duration::from_millis(cache.flushing_period as u64))
+                .max_cached_counters(cache.max_counters)
+                .build_with_preloaded_scripts()
+                .await?;
+            Ok(Box::new(storage))
+        } else {
+            let storage = AsyncRedisStorage::from_provider(provider);
+            storage.preload_scripts().await?;
+            Ok(Box::new(storage))
+        }
     }
 
-    async fn storage_using_redis_and_local_cache(
-        redis_url: &str,
-        cache_cfg: &RedisStorageCacheConfiguration,
-    ) -> CachedRedisStorage {
-        // TODO: Not all the options are configurable via ENV. Add them as needed.
+    async fn connect_redis(
+        cfg: &RedisStorageConfiguration,
+    ) -> redis::RedisResult<redis::aio::ConnectionManager> {
+        use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 
-        let cached_redis_storage = CachedRedisStorageBuilder::new(redis_url)
-            .batch_size(cache_cfg.batch_size)
-            .flushing_period(Duration::from_millis(cache_cfg.flushing_period as u64))
-            .max_cached_counters(cache_cfg.max_counters)
-            .response_timeout(Duration::from_millis(cache_cfg.response_timeout));
-
-        cached_redis_storage.build().await.unwrap_or_else(|err| {
-            let redacted_redis_url = redacted_url(String::from(redis_url));
-            eprintln!("Failed to connect to Redis at {redacted_redis_url}: {err}");
-            process::exit(1)
-        })
+        let config = ConnectionManagerConfig::default();
+        let config = match &cfg.cache {
+            Some(cache) => {
+                let timeout = Duration::from_millis(cache.response_timeout);
+                config
+                    .set_response_timeout(Some(timeout))
+                    .set_connection_timeout(Some(timeout * 3 + Duration::from_millis(50)))
+                    .set_number_of_retries(1)
+            }
+            None => config
+                .set_response_timeout(None)
+                .set_connection_timeout(None),
+        };
+        let client = redis::Client::open(cfg.url.as_str())?;
+        ConnectionManager::new_with_config(client, config).await
     }
 
     fn disk_limiter(cfg: DiskStorageConfiguration, reservation_limits: ReservationLimits) -> Self {

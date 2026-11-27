@@ -20,6 +20,7 @@ distributed_storage = ["limitador/distributed_storage"]
 
 [dependencies]
 limitador = { path = "../limitador" }
+redis = { version = "1.7", default-features = false, features = ["connection-manager", "tokio-rustls-comp"] }
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"
 tonic = "0.14"
