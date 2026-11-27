@@ -20,8 +20,8 @@ pub use connection::{
     SyncRedisConnectionProvider,
 };
 pub use redis_async::AsyncRedisStorage;
-pub use redis_cached::CachedRedisStorage;
 pub use redis_cached::CachedRedisStorageProviderBuilder;
+pub use redis_cached::{CachedRedisHealth, CachedRedisStorage, CachedRedisSubscription};
 pub use redis_sync::RedisStorage;
 
 impl From<RedisError> for StorageErr {
