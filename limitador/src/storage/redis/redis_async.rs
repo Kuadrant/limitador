@@ -86,40 +86,60 @@ impl AsyncCounterStorage for AsyncRedisStorage {
         delta: u64,
     ) -> Result<Authorization, StorageErr> {
         let mut con = self.provider.acquire().await?;
-        let counter_keys: Vec<Vec<u8>> = counters.iter().map(key_for_counter).collect();
-
         if let Some(res) = Self::evaluate(&mut con, counters, delta).await? {
             return Ok(res);
         }
 
         let script = redis::Script::new(SCRIPT_UPDATE_COUNTER);
+        let append_update = |pipeline: &mut redis::Pipeline, counter: &Counter| {
+            pipeline.invoke_script(
+                script
+                    .key(key_for_counter(counter))
+                    .key(key_for_counters_of_limit(counter.limit()))
+                    .arg(counter.window().as_secs())
+                    .arg(delta),
+            );
+        };
         let mut pipeline = redis::pipe();
-        let mut pipeline = &mut pipeline;
-        for (counter_idx, key) in counter_keys.iter().enumerate() {
-            let counter = &counters[counter_idx];
-            pipeline = pipeline
-                .invoke_script(
-                    script
-                        .key(key)
-                        .key(key_for_counters_of_limit(counter.limit()))
-                        .arg(counter.window().as_secs())
-                        .arg(delta),
-                )
-                .ignore()
+        for counter in counters.iter() {
+            append_update(&mut pipeline, counter);
         }
-        if let Err(err) = pipeline
-            .query_async::<()>(&mut con)
+        // A pipeline may partially succeed. Preserve each reply so recovery never
+        // resends a mutation that succeeded or whose outcome is unknown.
+        let replies: Vec<redis::RedisResult<()>> = pipeline
+            .ignore_errors()
+            .query_async(&mut con)
             .instrument(info_span!("datastore"))
-            .await
-        {
-            if err.kind() == ErrorKind::Server(ServerErrorKind::NoScript) {
-                script.prepare_invoke().load_async(&mut con).await?;
-                pipeline
-                    .query_async::<()>(&mut con)
-                    .instrument(info_span!("datastore"))
-                    .await?;
-            } else {
-                Err(err)?;
+            .await?;
+        if replies.len() != counters.len() {
+            return Err(StorageErr::internal(
+                "Redis update pipeline response count mismatch",
+            ));
+        }
+        let mut retry = redis::pipe();
+        for (counter, reply) in counters.iter().zip(replies) {
+            match reply {
+                Err(error) if error.kind() == ErrorKind::Server(ServerErrorKind::NoScript) => {
+                    append_update(&mut retry, counter);
+                }
+                other => other?,
+            }
+        }
+        if !retry.is_empty() {
+            script.prepare_invoke().load_async(&mut con).await?;
+            let replies: Vec<redis::RedisResult<()>> = retry
+                .ignore_errors()
+                .query_async(&mut con)
+                .instrument(info_span!("datastore"))
+                .await?;
+            if replies.len() != retry.len() {
+                return Err(StorageErr::internal(
+                    "Redis update pipeline response count mismatch",
+                ));
+            }
+            // One recovery attempt only, including if Redis loses the script again.
+            for reply in replies {
+                reply?;
             }
         }
 
@@ -652,7 +672,7 @@ mod tests {
         use crate::storage::redis::{AsyncRedisConnection, AsyncRedisConnectionProvider};
         use async_trait::async_trait;
         use redis::aio::ConnectionLike;
-        use redis::{Cmd, Pipeline, RedisFuture, Value};
+        use redis::{Cmd, ErrorKind, Pipeline, RedisFuture, ServerErrorKind, Value};
         use redis_test::{MockCmd, MockRedisConnection};
         use std::error::Error;
         use std::io;
@@ -740,6 +760,178 @@ mod tests {
                 )
                 .ignore();
             pipeline
+        }
+
+        fn read_many(counters: &[Counter]) -> Cmd {
+            let mut command = redis::cmd("EVALSHA");
+            command
+                .arg(redis::Script::new(VALUES_AND_TTLS).get_hash())
+                .arg(counters.len());
+            for counter in counters {
+                command.arg(key_for_counter(counter));
+            }
+            command
+        }
+
+        fn write_many(counters: &[Counter]) -> Pipeline {
+            let mut pipeline = redis::pipe();
+            for counter in counters {
+                pipeline.invoke_script(
+                    redis::Script::new(SCRIPT_UPDATE_COUNTER)
+                        .key(key_for_counter(counter))
+                        .key(key_for_counters_of_limit(counter.limit()))
+                        .arg(60)
+                        .arg(1),
+                );
+            }
+            pipeline
+        }
+
+        fn missing_script() -> Value {
+            redis::parse_redis_value(b"-NOSCRIPT missing script\r\n").unwrap()
+        }
+
+        fn successful_read(counters: &[Counter]) -> MockCmd {
+            MockCmd::new(
+                read_many(counters),
+                Ok(counters
+                    .iter()
+                    .flat_map(|_| [Value::Int(0), Value::Int(60_000)])
+                    .collect::<Vec<_>>()),
+            )
+        }
+
+        #[tokio::test]
+        async fn pipeline_recovers_only_missing_script_commands_on_same_lease() {
+            let mut counters = vec![
+                counter("already_written", 10),
+                counter("missing_script", 10),
+            ];
+            let provider = Provider::new(vec![
+                successful_read(&counters),
+                MockCmd::with_values(
+                    write_many(&counters),
+                    Ok(vec![Value::Nil, missing_script()]),
+                ),
+                MockCmd::new(
+                    redis::cmd("SCRIPT").arg("LOAD").arg(SCRIPT_UPDATE_COUNTER),
+                    Ok(redis::Script::new(SCRIPT_UPDATE_COUNTER).get_hash()),
+                ),
+                MockCmd::with_values(write_many(&counters[1..]), Ok(vec![Value::Nil])),
+            ]);
+            let storage = AsyncRedisStorage::from_provider(provider.clone());
+            assert!(matches!(
+                storage.check_and_update(&mut counters, 1).await.unwrap(),
+                Authorization::Ok
+            ));
+            assert_eq!(provider.acquisitions.load(Ordering::SeqCst), 1);
+            assert!(provider.connection.try_lock().is_ok());
+        }
+
+        #[tokio::test]
+        async fn pipeline_does_not_replay_transport_errors_or_other_command_errors() {
+            for replies in [
+                Err(redis::RedisError::from(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "lost pipeline reply",
+                ))),
+                Ok(vec![
+                    missing_script(),
+                    redis::parse_redis_value(b"-WRONGTYPE unexpected value\r\n").unwrap(),
+                ]),
+            ] {
+                let expected = match &replies {
+                    Err(error) => error.kind(),
+                    Ok(_) => ErrorKind::Extension,
+                };
+                let mut counters = vec![counter("first", 10), counter("second", 10)];
+                let provider = Provider::new(vec![
+                    successful_read(&counters),
+                    MockCmd::with_values(write_many(&counters), replies),
+                ]);
+                let storage = AsyncRedisStorage::from_provider(provider.clone());
+                let error = storage
+                    .check_and_update(&mut counters, 1)
+                    .await
+                    .err()
+                    .unwrap();
+                let source = error
+                    .source()
+                    .unwrap()
+                    .downcast_ref::<redis::RedisError>()
+                    .unwrap();
+                assert_eq!(source.kind(), expected);
+                assert!(provider.connection.try_lock().is_ok());
+            }
+        }
+
+        #[tokio::test]
+        async fn pipeline_stops_after_load_failure_or_repeated_noscript() {
+            for load_fails in [true, false] {
+                let mut counters = vec![counter("missing_script", 10)];
+                let mut commands = vec![
+                    successful_read(&counters),
+                    MockCmd::with_values(write_many(&counters), Ok(vec![missing_script()])),
+                ];
+                let load_result = if load_fails {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "load timed out").into())
+                } else {
+                    Ok(Value::BulkString(
+                        redis::Script::new(SCRIPT_UPDATE_COUNTER)
+                            .get_hash()
+                            .as_bytes()
+                            .to_vec(),
+                    ))
+                };
+                commands.push(MockCmd::new(
+                    redis::cmd("SCRIPT").arg("LOAD").arg(SCRIPT_UPDATE_COUNTER),
+                    load_result,
+                ));
+                if !load_fails {
+                    commands.push(MockCmd::with_values(
+                        write_many(&counters),
+                        Ok(vec![missing_script()]),
+                    ));
+                }
+                let provider = Provider::new(commands);
+                let storage = AsyncRedisStorage::from_provider(provider.clone());
+                let error = storage
+                    .check_and_update(&mut counters, 1)
+                    .await
+                    .err()
+                    .unwrap();
+                let source = error
+                    .source()
+                    .unwrap()
+                    .downcast_ref::<redis::RedisError>()
+                    .unwrap();
+                if load_fails {
+                    assert!(source.is_timeout());
+                } else {
+                    assert_eq!(source.kind(), ErrorKind::Server(ServerErrorKind::NoScript));
+                }
+                assert_eq!(provider.acquisitions.load(Ordering::SeqCst), 1);
+                assert!(provider.connection.try_lock().is_ok());
+            }
+        }
+
+        #[tokio::test]
+        async fn pipeline_rejects_wrong_response_count_without_replay() {
+            for replies in [vec![], vec![missing_script(), Value::Nil]] {
+                let mut counters = vec![counter("wrong_response_count", 10)];
+                let provider = Provider::new(vec![
+                    successful_read(&counters),
+                    MockCmd::with_values(write_many(&counters), Ok(replies)),
+                ]);
+                let storage = AsyncRedisStorage::from_provider(provider.clone());
+                let error = storage
+                    .check_and_update(&mut counters, 1)
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(error.msg().contains("response count"));
+                assert!(provider.connection.try_lock().is_ok());
+            }
         }
 
         #[test]
