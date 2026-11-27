@@ -14,9 +14,13 @@ use limitador::storage::disk::{DiskStorage, OptimizeFor};
 use limitador::storage::distributed::CrInMemoryStorage;
 use limitador::storage::in_memory::InMemoryStorage;
 #[cfg(feature = "redis_storage")]
-use limitador::storage::redis::CachedRedisStorageBuilder;
+use limitador::storage::redis::CachedRedisStorage;
 use limitador::storage::{AsyncCounterStorage, CounterStorage};
 use limitador::{AsyncRateLimiter, RateLimiter};
+
+#[cfg(feature = "redis_storage")]
+#[path = "../tests/support/blocking_redis.rs"]
+mod blocking_redis;
 
 const SEED: u64 = 42;
 
@@ -239,11 +243,15 @@ fn bench_cached_redis(c: &mut Criterion) {
         .unwrap();
 
     async fn create_storage() -> Box<dyn AsyncCounterStorage> {
-        let storage_builder = CachedRedisStorageBuilder::new("redis://127.0.0.1:6379");
-        let storage = storage_builder
+        let client = redis::Client::open("redis://127.0.0.1:6379").unwrap();
+        let provider = std::sync::Arc::new(
+            redis::aio::ConnectionManager::new(client)
+                .await
+                .expect("We need a Redis running locally"),
+        );
+        let storage = CachedRedisStorage::builder_with_provider(provider)
             .build()
-            .await
-            .expect("We need a Redis running locally");
+            .unwrap();
         storage.clear().await.unwrap();
         Box::new(storage)
     }
@@ -282,13 +290,18 @@ fn bench_cached_redis(c: &mut Criterion) {
 
 #[cfg(feature = "redis_storage")]
 fn bench_redis(c: &mut Criterion) {
+    fn storage() -> Box<dyn CounterStorage> {
+        let pool = std::sync::Arc::new(blocking_redis::pool());
+        Box::new(limitador::storage::redis::RedisStorage::from_provider(pool))
+    }
+
     let mut group = c.benchmark_group("Redis");
     for scenario in TEST_SCENARIOS {
         group.bench_with_input(
             BenchmarkId::new("is_rate_limited", scenario),
             scenario,
             |b: &mut Bencher, test_scenario: &&TestScenario| {
-                let storage = Box::<limitador::storage::redis::RedisStorage>::default();
+                let storage = storage();
                 bench_is_rate_limited(b, test_scenario, storage);
             },
         );
@@ -296,7 +309,7 @@ fn bench_redis(c: &mut Criterion) {
             BenchmarkId::new("update_counters", scenario),
             scenario,
             |b: &mut Bencher, test_scenario: &&TestScenario| {
-                let storage = Box::<limitador::storage::redis::RedisStorage>::default();
+                let storage = storage();
                 bench_update_counters(b, test_scenario, storage);
             },
         );
@@ -304,7 +317,7 @@ fn bench_redis(c: &mut Criterion) {
             BenchmarkId::new("check_rate_limited_and_update", scenario),
             scenario,
             |b: &mut Bencher, test_scenario: &&TestScenario| {
-                let storage = Box::<limitador::storage::redis::RedisStorage>::default();
+                let storage = storage();
                 bench_check_rate_limited_and_update(b, test_scenario, storage);
             },
         );

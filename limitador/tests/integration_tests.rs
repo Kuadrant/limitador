@@ -1,5 +1,9 @@
 #![deny(clippy::all)]
 
+#[cfg(feature = "redis_storage")]
+#[path = "support/blocking_redis.rs"]
+mod blocking_redis;
+
 macro_rules! test_with_all_storage_impls {
     // This macro uses the "paste" crate to define the names of the functions.
     // Also, the Redis tests cannot be run in parallel. The "serial" tag from
@@ -34,12 +38,12 @@ macro_rules! test_with_all_storage_impls {
             #[tokio::test]
             #[serial]
             async fn [<$function _with_sync_redis>]() {
-                let storage = RedisStorage::default();
+                let storage = blocking_redis_storage();
                 storage.clear().unwrap();
                 let rate_limiter = RateLimiter::new_with_storage(
                     Box::new(storage)
                 );
-                RedisStorage::default().clear().unwrap();
+                blocking_redis_storage().clear().unwrap();
                 $function(&mut TestsLimiter::new_from_blocking_impl(rate_limiter)).await;
             }
 
@@ -47,7 +51,7 @@ macro_rules! test_with_all_storage_impls {
             #[tokio::test]
             #[serial]
             async fn [<$function _with_async_redis>]() {
-                let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379").await.expect("We need a Redis running locally");
+                let storage = AsyncRedisStorage::from_provider(redis_provider().await);
                 storage.clear().await.unwrap();
                 let rate_limiter = AsyncRateLimiter::new_with_storage(
                     Box::new(storage)
@@ -59,10 +63,10 @@ macro_rules! test_with_all_storage_impls {
             #[tokio::test]
             #[serial]
             async fn [<$function _with_async_redis_and_local_cache>]() {
-                let storage_builder = CachedRedisStorageBuilder::new("redis://127.0.0.1:6379").
+                let storage_builder = CachedRedisStorage::builder_with_provider(redis_provider().await).
                     flushing_period(Duration::from_millis(2)).
                     max_cached_counters(10000);
-                let storage = storage_builder.build().await.expect("We need a Redis running locally");
+                let storage = storage_builder.build().expect("We need a Redis running locally");
                 storage.clear().await.unwrap();
                 let rate_limiter = AsyncRateLimiter::new_with_storage(
                     Box::new(storage)
@@ -102,7 +106,7 @@ macro_rules! test_with_reservation_capable_storage_impls {
             #[tokio::test]
             #[serial]
             async fn [<$function _with_sync_redis>]() {
-                let storage = RedisStorage::default();
+                let storage = blocking_redis_storage();
                 storage.clear().unwrap();
                 let rate_limiter = RateLimiter::new_with_storage(
                     Box::new(storage)
@@ -114,7 +118,7 @@ macro_rules! test_with_reservation_capable_storage_impls {
             #[tokio::test]
             #[serial]
             async fn [<$function _with_async_redis>]() {
-                let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379").await.expect("We need a Redis running locally");
+                let storage = AsyncRedisStorage::from_provider(redis_provider().await);
                 storage.clear().await.unwrap();
                 let rate_limiter = AsyncRateLimiter::new_with_storage(
                     Box::new(storage)
@@ -126,10 +130,10 @@ macro_rules! test_with_reservation_capable_storage_impls {
             #[tokio::test]
             #[serial]
             async fn [<$function _with_async_redis_and_local_cache>]() {
-                let storage_builder = CachedRedisStorageBuilder::new("redis://127.0.0.1:6379").
+                let storage_builder = CachedRedisStorage::builder_with_provider(redis_provider().await).
                     flushing_period(Duration::from_millis(2)).
                     max_cached_counters(10000);
-                let storage = storage_builder.build().await.expect("We need a Redis running locally");
+                let storage = storage_builder.build().expect("We need a Redis running locally");
                 storage.clear().await.unwrap();
                 let rate_limiter = AsyncRateLimiter::new_with_storage(
                     Box::new(storage)
@@ -212,7 +216,7 @@ mod test {
     cfg_if::cfg_if! {
         if #[cfg(feature = "redis_storage")] {
             use limitador::storage::redis::AsyncRedisStorage;
-            use limitador::storage::redis::CachedRedisStorageBuilder;
+            use limitador::storage::redis::CachedRedisStorage;
             use limitador::storage::redis::RedisStorage;
 
             use limitador::AsyncRateLimiter;
@@ -317,7 +321,7 @@ mod test {
     #[tokio::test]
     #[serial]
     async fn reserve_denies_amount_zero_when_already_over_limit_with_sync_redis() {
-        let storage = RedisStorage::default();
+        let storage = blocking_redis_storage();
         storage.clear().unwrap();
         let rate_limiter = RateLimiter::new_with_storage(Box::new(storage));
         reserve_denies_amount_zero_when_already_over_limit(
@@ -330,9 +334,7 @@ mod test {
     #[tokio::test]
     #[serial]
     async fn reserve_denies_amount_zero_when_already_over_limit_with_async_redis() {
-        let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .expect("We need a Redis running locally");
+        let storage = AsyncRedisStorage::from_provider(redis_provider().await);
         storage.clear().await.unwrap();
         let rate_limiter = AsyncRateLimiter::new_with_storage(Box::new(storage));
         reserve_denies_amount_zero_when_already_over_limit(&mut TestsLimiter::new_from_async_impl(
@@ -345,12 +347,11 @@ mod test {
     #[tokio::test]
     #[serial]
     async fn reserve_denies_amount_zero_when_already_over_limit_with_async_redis_and_local_cache() {
-        let storage_builder = CachedRedisStorageBuilder::new("redis://127.0.0.1:6379")
+        let storage_builder = CachedRedisStorage::builder_with_provider(redis_provider().await)
             .flushing_period(Duration::from_millis(2))
             .max_cached_counters(10000);
         let storage = storage_builder
             .build()
-            .await
             .expect("We need a Redis running locally");
         storage.clear().await.unwrap();
         let rate_limiter = AsyncRateLimiter::new_with_storage(Box::new(storage));
@@ -358,6 +359,21 @@ mod test {
             rate_limiter,
         ))
         .await;
+    }
+
+    #[cfg(feature = "redis_storage")]
+    fn blocking_redis_storage() -> RedisStorage {
+        RedisStorage::from_provider(std::sync::Arc::new(crate::blocking_redis::pool()))
+    }
+
+    #[cfg(feature = "redis_storage")]
+    async fn redis_provider() -> std::sync::Arc<redis::aio::ConnectionManager> {
+        let client = redis::Client::open("redis://127.0.0.1:6379").unwrap();
+        std::sync::Arc::new(
+            redis::aio::ConnectionManager::new(client)
+                .await
+                .expect("We need a Redis running locally"),
+        )
     }
 
     test_with_distributed_storage_impls!(distributed_rate_limited);
@@ -1834,7 +1850,6 @@ mod test {
     #[test]
     #[serial]
     fn concurrent_reserve_calls_never_exceed_the_limit_with_sync_redis() {
-        use limitador::storage::redis::RedisStorage;
         use limitador::RateLimiter;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -1843,7 +1858,7 @@ mod test {
         const AMOUNT: u64 = 5;
         const CONCURRENT_REQUESTS: usize = 20;
 
-        let storage = RedisStorage::default();
+        let storage = blocking_redis_storage();
         storage.clear().unwrap();
         let rl = Arc::new(RateLimiter::new_with_storage(Box::new(storage)));
         let namespace = "sync_redis_race";
@@ -1892,9 +1907,7 @@ mod test {
         const AMOUNT: u64 = 5;
         const CONCURRENT_REQUESTS: usize = 20;
 
-        let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .expect("We need a Redis running locally");
+        let storage = AsyncRedisStorage::from_provider(redis_provider().await);
         storage.clear().await.unwrap();
         let rl = Arc::new(AsyncRateLimiter::new_with_storage(Box::new(storage)));
         let namespace = "async_redis_race";

@@ -1,20 +1,19 @@
 extern crate redis;
 
-use self::redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use self::redis::ConnectionInfo;
 use crate::counter::Counter;
 use crate::limit::Limit;
 use crate::reservation::ReservationId;
 use crate::storage::keys::*;
-use crate::storage::redis::scripts::{SCRIPT_RESERVE, SCRIPT_UPDATE_COUNTER, VALUES_AND_TTLS};
+use crate::storage::redis::scripts::{
+    load_scripts, ASYNC_SCRIPTS, SCRIPT_RESERVE, SCRIPT_UPDATE_COUNTER, VALUES_AND_TTLS,
+};
 use crate::storage::redis::{is_limited, AsyncRedisConnectionProvider};
 use crate::storage::{AsyncCounterStorage, Authorization, StorageErr};
 use async_trait::async_trait;
 use redis::aio::ConnectionLike;
-use redis::{ErrorKind, RedisError, ServerErrorKind};
+use redis::{ErrorKind, ServerErrorKind};
 use std::collections::HashSet;
 use std::ops::Deref;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info_span, Instrument};
@@ -334,28 +333,11 @@ impl AsyncRedisStorage {
         Self { provider }
     }
 
-    pub async fn new(redis_url: &str) -> Result<Self, RedisError> {
-        let info = ConnectionInfo::from_str(redis_url)?;
-        Self::new_with_conn_manager(
-            ConnectionManager::new_with_config(
-                redis::Client::open(info)
-                    .expect("This couldn't fail in the past, yet now it did somehow!"),
-                ConnectionManagerConfig::default()
-                    .set_connection_timeout(None)
-                    .set_response_timeout(None),
-            )
-            .await?,
-        )
-        .await
-    }
-
-    pub async fn new_with_conn_manager(
-        mut conn_manager: ConnectionManager,
-    ) -> Result<Self, RedisError> {
-        Self::load_script(&mut conn_manager, SCRIPT_UPDATE_COUNTER).await?;
-        Self::load_script(&mut conn_manager, VALUES_AND_TTLS).await?;
-        Self::load_script(&mut conn_manager, SCRIPT_RESERVE).await?;
-        Ok(Self::from_provider(Arc::new(conn_manager)))
+    /// Verify script loading access and preload the scripts used by async storage.
+    pub async fn preload_scripts(&self) -> Result<(), StorageErr> {
+        let mut connection = self.provider.acquire().await?;
+        load_scripts(&mut connection, ASYNC_SCRIPTS).await?;
+        Ok(())
     }
 
     async fn delete_counters_associated_with_limit(&self, limit: &Limit) -> Result<(), StorageErr> {
@@ -381,15 +363,6 @@ impl AsyncRedisStorage {
             .query_async::<()>(&mut con)
             .await?;
 
-        Ok(())
-    }
-
-    pub(super) async fn load_script(
-        con: &mut impl ConnectionLike,
-        script: &str,
-    ) -> Result<(), RedisError> {
-        let script = redis::Script::new(script);
-        script.prepare_invoke().load_async(con).await?;
         Ok(())
     }
 
@@ -438,7 +411,6 @@ mod tests {
     use crate::storage::keys::key_for_reservations;
     use crate::storage::redis::AsyncRedisStorage;
     use crate::storage::{AsyncCounterStorage, Authorization};
-    use redis::ErrorKind;
     use serial_test::serial;
     use std::sync::Arc;
     use std::time::Duration;
@@ -456,27 +428,23 @@ mod tests {
             .expect("must have a counter")
     }
 
-    #[tokio::test]
-    async fn errs_on_bad_url() {
-        let result = AsyncRedisStorage::new("cassandra://127.0.0.1:6379").await;
-        assert!(result.is_err());
-        assert_eq!(result.err().unwrap().kind(), ErrorKind::InvalidClientConfig);
-    }
-
-    #[tokio::test]
-    async fn errs_on_connection_issue() {
-        let result = AsyncRedisStorage::new("redis://127.0.0.1:21").await;
-        assert!(result.is_err());
-        let error = result.err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::Io);
-        assert!(error.is_connection_refusal())
+    pub(super) async fn test_provider(url: &str) -> Arc<redis::aio::ConnectionManager> {
+        let config = redis::aio::ConnectionManagerConfig::default()
+            .set_connection_timeout(None)
+            .set_response_timeout(None);
+        let client = redis::Client::open(url).unwrap();
+        Arc::new(
+            redis::aio::ConnectionManager::new_with_config(client, config)
+                .await
+                .unwrap(),
+        )
     }
 
     #[tokio::test]
     #[serial]
     async fn does_not_apply_default_response_timeout() {
         let redis_url = "redis://127.0.0.1:6379";
-        let storage = AsyncRedisStorage::new(redis_url).await.unwrap();
+        let storage = AsyncRedisStorage::from_provider(test_provider(redis_url).await);
         let mut connection = redis::Client::open(redis_url)
             .unwrap()
             .get_multiplexed_async_connection()
@@ -504,9 +472,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn check_and_update_reloads_missing_script() {
-        let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let storage =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         storage.clear().await.unwrap();
         let mut counters = vec![counter("async_missing_script", 10)];
         let mut connection = storage.provider.acquire().await.unwrap();
@@ -530,9 +497,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn reserve_with_hold_amount_zero_creates_no_entry() {
-        let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let storage =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         storage.clear().await.unwrap();
         let mut counters = vec![counter("async_reserve_hold_zero_test", 10)];
         let reservation_id = ReservationId::new();
@@ -568,9 +534,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn reserve_with_check_amount_zero_creates_no_reservation_entry() {
-        let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let storage =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         storage.clear().await.unwrap();
         let mut counters = vec![counter("async_reserve_check_zero_test", 10)];
         let reservation_id = ReservationId::new();
@@ -606,9 +571,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn remaining_reflects_hold_amount_not_check_amount() {
-        let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let storage =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         storage.clear().await.unwrap();
         // max_value=1000, requesting/checking 500 but policy (e.g. max_fraction) clamps
         // the actual hold down to 100.
@@ -649,9 +613,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn injected_storage_retains_existing_counters_with_new_maximum() {
-        let original = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let original =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         original.clear().await.unwrap();
         original
             .update_counter(&counter("provider_existing", 10), 7)

@@ -7,19 +7,18 @@ use crate::storage::redis::counters_cache::{
     AddError, CachedCounterValue, CountersCache, CountersCacheBuilder,
 };
 use crate::storage::redis::redis_async::AsyncRedisStorage;
-use crate::storage::redis::scripts::BATCH_UPDATE_COUNTERS;
+use crate::storage::redis::scripts::{load_scripts, ASYNC_SCRIPTS, BATCH_UPDATE_COUNTERS};
 use crate::storage::redis::{
     AsyncRedisConnectionProvider, DEFAULT_BATCH_SIZE, DEFAULT_FLUSHING_PERIOD_SEC,
-    DEFAULT_MAX_CACHED_COUNTERS, DEFAULT_RESPONSE_TIMEOUT_MS,
+    DEFAULT_MAX_CACHED_COUNTERS,
 };
 use crate::storage::{AsyncCounterStorage, Authorization, StorageErr};
 use async_trait::async_trait;
 use backon::{BackoffBuilder, ExponentialBuilder};
 use metrics::gauge;
-use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
-use redis::{ConnectionInfo, ErrorKind, RedisError};
+use redis::aio::ConnectionLike;
+use redis::{ErrorKind, RedisError};
 use std::collections::{HashMap, HashSet};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -378,50 +377,6 @@ impl CachedRedisStorage {
         first_limited.unwrap_or(Authorization::Ok)
     }
 
-    pub async fn new(redis_url: &str) -> Result<Self, RedisError> {
-        Self::new_with_options(
-            redis_url,
-            DEFAULT_BATCH_SIZE,
-            Duration::from_secs(DEFAULT_FLUSHING_PERIOD_SEC),
-            DEFAULT_MAX_CACHED_COUNTERS,
-            Duration::from_millis(DEFAULT_RESPONSE_TIMEOUT_MS),
-        )
-        .await
-    }
-
-    async fn new_with_options(
-        redis_url: &str,
-        batch_size: usize,
-        flushing_period: Duration,
-        max_cached_counters: usize,
-        response_timeout: Duration,
-    ) -> Result<Self, RedisError> {
-        validate_cache_options(batch_size, max_cached_counters)?;
-        let info = ConnectionInfo::from_str(redis_url)?;
-        let redis_conn_manager = ConnectionManager::new_with_config(
-            redis::Client::open(info)
-                .expect("This couldn't fail in the past, yet now it did somehow!"),
-            ConnectionManagerConfig::default()
-                .set_connection_timeout(Some((response_timeout * 3) + Duration::from_millis(50)))
-                .set_response_timeout(Some(response_timeout))
-                .set_number_of_retries(1),
-        )
-        .await?;
-
-        let async_redis_storage =
-            AsyncRedisStorage::new_with_conn_manager(redis_conn_manager.clone()).await?;
-        AsyncRedisStorage::load_script(&mut redis_conn_manager.clone(), BATCH_UPDATE_COUNTERS)
-            .await?;
-
-        Ok(Self::start_worker(
-            Arc::new(redis_conn_manager),
-            async_redis_storage,
-            batch_size,
-            flushing_period,
-            max_cached_counters,
-        ))
-    }
-
     pub fn builder_with_provider(
         provider: Arc<dyn AsyncRedisConnectionProvider>,
     ) -> CachedRedisStorageProviderBuilder {
@@ -435,7 +390,6 @@ impl CachedRedisStorage {
 
     fn start_worker(
         provider: Arc<dyn AsyncRedisConnectionProvider>,
-        async_redis_storage: AsyncRedisStorage,
         batch_size: usize,
         flushing_period: Duration,
         max_cached_counters: usize,
@@ -445,6 +399,7 @@ impl CachedRedisStorage {
                 .max_cached_counters(max_cached_counters)
                 .build(flushing_period),
         );
+        let async_redis_storage = AsyncRedisStorage::from_provider(Arc::clone(&provider));
         let state = Arc::new(StorageState::default());
         let worker = spawn_flush_worker(
             provider,
@@ -498,57 +453,6 @@ fn flip_partitioned(storage: &AtomicBool, partition: bool) -> bool {
     we_flipped
 }
 
-pub struct CachedRedisStorageBuilder {
-    redis_url: String,
-    batch_size: usize,
-    flushing_period: Duration,
-    max_cached_counters: usize,
-    response_timeout: Duration,
-}
-
-impl CachedRedisStorageBuilder {
-    pub fn new(redis_url: &str) -> Self {
-        Self {
-            redis_url: redis_url.to_string(),
-            batch_size: DEFAULT_BATCH_SIZE,
-            flushing_period: Duration::from_secs(DEFAULT_FLUSHING_PERIOD_SEC),
-            max_cached_counters: DEFAULT_MAX_CACHED_COUNTERS,
-            response_timeout: Duration::from_millis(DEFAULT_RESPONSE_TIMEOUT_MS),
-        }
-    }
-
-    pub fn batch_size(mut self, batch_size: usize) -> Self {
-        self.batch_size = batch_size;
-        self
-    }
-
-    pub fn flushing_period(mut self, flushing_period: Duration) -> Self {
-        self.flushing_period = flushing_period;
-        self
-    }
-
-    pub fn max_cached_counters(mut self, max_cached_counters: usize) -> Self {
-        self.max_cached_counters = max_cached_counters;
-        self
-    }
-
-    pub fn response_timeout(mut self, response_timeout: Duration) -> Self {
-        self.response_timeout = response_timeout;
-        self
-    }
-
-    pub async fn build(self) -> Result<CachedRedisStorage, RedisError> {
-        CachedRedisStorage::new_with_options(
-            &self.redis_url,
-            self.batch_size,
-            self.flushing_period,
-            self.max_cached_counters,
-            self.response_timeout,
-        )
-        .await
-    }
-}
-
 pub struct CachedRedisStorageProviderBuilder {
     provider: Arc<dyn AsyncRedisConnectionProvider>,
     batch_size: usize,
@@ -581,14 +485,25 @@ impl CachedRedisStorageProviderBuilder {
                 false,
             )
         })?;
-        let async_redis_storage = AsyncRedisStorage::from_provider(Arc::clone(&self.provider));
         Ok(CachedRedisStorage::start_worker(
             self.provider,
-            async_redis_storage,
             self.batch_size,
             self.flushing_period,
             self.max_cached_counters,
         ))
+    }
+
+    pub async fn build_with_preloaded_scripts(self) -> Result<CachedRedisStorage, StorageErr> {
+        validate_cache_options(self.batch_size, self.max_cached_counters)?;
+        {
+            let mut connection = self.provider.acquire().await?;
+            load_scripts(
+                &mut connection,
+                ASYNC_SCRIPTS.into_iter().chain([BATCH_UPDATE_COUNTERS]),
+            )
+            .await?;
+        }
+        self.build()
     }
 }
 
@@ -1004,7 +919,7 @@ mod tests {
         flush_batcher_and_update_counters, update_counters, Flushed,
     };
     use crate::storage::redis::{AsyncRedisConnection, AsyncRedisConnectionProvider};
-    use crate::storage::redis::{AsyncRedisStorage, CachedRedisStorage, CachedRedisStorageBuilder};
+    use crate::storage::redis::{AsyncRedisStorage, CachedRedisStorage};
     use crate::storage::{AsyncCounterStorage, Authorization, StorageErr};
     use redis::aio::ConnectionLike;
     use redis::{Cmd, ErrorKind, RedisError, Value};
@@ -1028,6 +943,11 @@ mod tests {
         }
     }
 
+    async fn test_provider() -> Arc<redis::aio::ConnectionManager> {
+        let client = redis::Client::open("redis://127.0.0.1:6379").unwrap();
+        Arc::new(redis::aio::ConnectionManager::new(client).await.unwrap())
+    }
+
     fn counter(namespace: &str, max_value: u64) -> Counter {
         let limit = Limit::new(
             namespace,
@@ -1048,31 +968,23 @@ mod tests {
             (1, 0, "capacity"),
             (1, tokio::sync::Semaphore::MAX_PERMITS + 1, "capacity"),
         ] {
-            let result = CachedRedisStorageBuilder::new("invalid Redis URL")
-                .batch_size(batch_size)
-                .max_cached_counters(capacity)
-                .build()
-                .await;
+            let result = CachedRedisStorage::builder_with_provider(Arc::new(TestProvider(
+                MockRedisConnection::new(vec![]),
+            )))
+            .batch_size(batch_size)
+            .max_cached_counters(capacity)
+            .build_with_preloaded_scripts()
+            .await;
             let error = result.err().expect("invalid settings must fail");
-            assert_eq!(error.kind(), ErrorKind::InvalidClientConfig);
+            use std::error::Error;
+            let cause = error
+                .source()
+                .unwrap()
+                .downcast_ref::<RedisError>()
+                .unwrap();
+            assert_eq!(cause.kind(), ErrorKind::InvalidClientConfig);
             assert!(error.to_string().contains(setting), "{error}");
         }
-    }
-
-    #[tokio::test]
-    async fn errs_on_bad_url() {
-        let result = CachedRedisStorage::new("cassandra://127.0.0.1:6379").await;
-        assert!(result.is_err());
-        assert_eq!(result.err().unwrap().kind(), ErrorKind::InvalidClientConfig);
-    }
-
-    #[tokio::test]
-    async fn errs_on_connection_issue() {
-        let result = CachedRedisStorage::new("redis://127.0.0.1:21").await;
-        assert!(result.is_err());
-        let error = result.err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::Io);
-        assert!(error.is_connection_refusal())
     }
 
     #[tokio::test]
@@ -1281,8 +1193,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn update_counter_is_immediately_visible_to_check_and_is_within_limits() {
-        let storage = CachedRedisStorage::new("redis://127.0.0.1:6379")
-            .await
+        let storage = CachedRedisStorage::builder_with_provider(test_provider().await)
+            .build()
             .unwrap();
         let mut counters = vec![counter("cached_update_counter_visibility_test", 10)];
 
@@ -1319,16 +1231,14 @@ mod tests {
     #[serial]
     async fn check_reads_authoritative_value_on_cache_miss() {
         // Another instance exhausts the counter directly in Redis.
-        let authority = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let authority = AsyncRedisStorage::from_provider(test_provider().await);
         let seed = counter("cached_check_cold_miss_test", 10);
         authority.update_counter(&seed, 10).await.unwrap();
 
         // A brand-new instance has never cached this counter: its `check` must still observe the
         // exhausted Redis value.
-        let cold = CachedRedisStorage::new("redis://127.0.0.1:6379")
-            .await
+        let cold = CachedRedisStorage::builder_with_provider(test_provider().await)
+            .build()
             .unwrap();
         let mut counters = vec![counter("cached_check_cold_miss_test", 10)];
         assert!(
@@ -1353,16 +1263,14 @@ mod tests {
     #[serial]
     async fn check_and_update_assumes_fresh_on_cache_miss() {
         // Another instance exhausts the counter directly in Redis.
-        let authority = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let authority = AsyncRedisStorage::from_provider(test_provider().await);
         let seed = counter("cached_check_and_update_cold_miss_test", 10);
         authority.update_counter(&seed, 10).await.unwrap();
 
         // A brand-new instance has never cached this counter. `check_and_update` assumes a fresh
         // counter on the miss and admits, without reading the exhausted Redis value.
-        let cold = CachedRedisStorage::new("redis://127.0.0.1:6379")
-            .await
+        let cold = CachedRedisStorage::builder_with_provider(test_provider().await)
+            .build()
             .unwrap();
         let mut counters = vec![counter("cached_check_and_update_cold_miss_test", 10)];
         assert!(
@@ -1393,10 +1301,9 @@ mod tests {
             .expect("must have a counter");
 
         // Reporting instance flushes to Redis quickly.
-        let reporter = CachedRedisStorageBuilder::new("redis://127.0.0.1:6379")
+        let reporter = CachedRedisStorage::builder_with_provider(test_provider().await)
             .flushing_period(Duration::from_millis(10))
             .build()
-            .await
             .unwrap();
         // Start from a clean counter so `remaining` is deterministic across reruns.
         reporter
@@ -1410,8 +1317,8 @@ mod tests {
 
         // A different instance that never cached this counter must observe the reported usage,
         // both in its admission decision and in the `remaining` it reports.
-        let other = CachedRedisStorage::new("redis://127.0.0.1:6379")
-            .await
+        let other = CachedRedisStorage::builder_with_provider(test_provider().await)
+            .build()
             .unwrap();
         let mut counters = vec![Counter::new((*limit).clone(), &Context::default())
             .unwrap()
@@ -1440,8 +1347,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn reserve_with_hold_amount_zero_creates_no_entry() {
-        let storage = CachedRedisStorage::new("redis://127.0.0.1:6379")
-            .await
+        let storage = CachedRedisStorage::builder_with_provider(test_provider().await)
+            .build()
             .unwrap();
         let mut counters = vec![counter("cached_reserve_hold_zero_test", 10)];
         let reservation_id = ReservationId::new();
@@ -1468,11 +1375,10 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn shutdown_drains_pending_writes_and_rejects_new_work() {
-        let storage = CachedRedisStorageBuilder::new("redis://127.0.0.1:6379")
+        let storage = CachedRedisStorage::builder_with_provider(test_provider().await)
             .flushing_period(Duration::from_secs(30))
             .batch_size(100)
             .build()
-            .await
             .unwrap();
         let counter = counter("cached_shutdown_drain", 10);
         let mut observer = redis::Client::open("redis://127.0.0.1:6379")

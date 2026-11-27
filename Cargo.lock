@@ -1987,6 +1987,7 @@ dependencies = [
  "prost 0.14.1",
  "prost-types 0.14.1",
  "quixotic-plecostomus-rustls-openssl",
+ "redis",
  "serde",
  "serde_yaml",
  "sysinfo",
