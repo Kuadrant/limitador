@@ -55,6 +55,8 @@ use std::{env, process};
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use thiserror::Error;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tokio::time::{timeout_at, Instant};
 use tracing::level_filters::LevelFilter;
 use tracing::Subscriber;
 use tracing_subscriber::fmt::format::FmtSpan;
@@ -72,6 +74,7 @@ const LIMITADOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LIMITADOR_PROFILE: &str = env!("LIMITADOR_PROFILE");
 const LIMITADOR_FEATURES: &str = env!("LIMITADOR_FEATURES");
 const LIMITADOR_HEADER: &str = "Limitador Server";
+const SERVER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Error, Debug)]
 pub enum LimitadorServerError {
@@ -447,26 +450,108 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    info!("Envoy RLS server starting on {}", envoy_rls_address);
-    tokio::spawn(run_envoy_rls_server(
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let signal = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = sigterm.recv() => Ok(()),
+            result = tokio::signal::ctrl_c() => result,
+        }
+
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await
+    };
+
+    let (stop, shutdown) = watch::channel(ShutdownPhase::NotStarted);
+    let grpc = run_envoy_rls_server(
         envoy_rls_address.to_string(),
         rate_limiter.clone(),
         rate_limit_headers,
         prometheus_metrics.clone(),
         grpc_reflection_service,
         reservation_config,
-    ));
-
-    info!("HTTP server starting on {}", http_api_address);
-    run_http_server(
+        shutdown.clone(),
+    );
+    let http = run_http_server(
         &http_api_address,
         rate_limiter.clone(),
         prometheus_metrics,
         status,
-    )
-    .await?;
+        async move {
+            let mut shutdown = shutdown;
+            let _ = shutdown
+                .wait_for(|phase| *phase != ShutdownPhase::NotStarted)
+                .await;
+        },
+    );
 
+    info!("Envoy RLS server starting on {}", envoy_rls_address);
+    info!("HTTP server starting on {}", http_api_address);
+    let mut listener_stopped = stop.subscribe();
+    let servers = async {
+        tokio::join!(
+            async {
+                let result = grpc.await;
+                begin_server_shutdown(&stop);
+                result
+            },
+            async {
+                let result = http.await;
+                begin_server_shutdown(&stop);
+                result
+            }
+        )
+    };
+    tokio::pin!(servers);
+    let (signal_result, stopped_servers) = tokio::select! {
+        results = &mut servers => (Ok(()), Some(results)),
+        result = signal => (result, None),
+        _ = listener_stopped.wait_for(|phase| *phase != ShutdownPhase::NotStarted) => (Ok(()), None),
+    };
+    drop(watcher);
+    let deadline = Instant::now() + SERVER_DRAIN_TIMEOUT;
+    begin_server_shutdown(&stop);
+    let (grpc_result, http_result) = match stopped_servers {
+        Some(results) => results,
+        None => match timeout_at(deadline, &mut servers).await {
+            Ok(results) => results,
+            Err(_) => {
+                tracing::warn!("Listener drain deadline elapsed");
+                stop.send_replace(ShutdownPhase::Forcing);
+                servers.await
+            }
+        },
+    };
+    let drain_result = match rate_limiter.as_ref() {
+        Limiter::Async(limiter) => limiter.shutdown(Duration::from_secs(5)).await,
+        Limiter::Blocking(_) => Ok(()),
+    };
+    if let Err(error) = &drain_result {
+        error!(%error, "Failed to drain the rate limiter on shutdown");
+    }
+    http_result?;
+    grpc_result?;
+    drain_result?;
+    signal_result?;
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShutdownPhase {
+    NotStarted,
+    Draining,
+    Forcing,
+}
+
+fn begin_server_shutdown(stop: &watch::Sender<ShutdownPhase>) {
+    stop.send_if_modified(|phase| {
+        if *phase != ShutdownPhase::NotStarted {
+            return false;
+        }
+        *phase = ShutdownPhase::Draining;
+        true
+    });
 }
 
 async fn parse_custom_labels_file(path: &Path) -> Result<HashMap<String, Expression>, String> {

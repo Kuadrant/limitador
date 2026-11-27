@@ -22,6 +22,7 @@ distributed_storage = ["limitador/distributed_storage"]
 limitador = { path = "../limitador" }
 redis = { version = "1.7", default-features = false, features = ["connection-manager", "tokio-rustls-comp"] }
 tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
 thiserror = "2"
 tonic = "0.14"
 tonic-reflection = "0.14"

@@ -281,6 +281,7 @@ pub async fn run_http_server(
     rate_limiter: Arc<Limiter>,
     prometheus_metrics: Arc<PrometheusMetrics>,
     status_reader: Arc<RwLock<Status>>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let data = web::Data::new(RateLimitData::new(
         rate_limiter,
@@ -291,7 +292,7 @@ pub async fn run_http_server(
     // This uses the paperclip crate to generate an OpenAPI spec.
     // Ref: https://paperclip.waffles.space/actix-plugin.html
 
-    HttpServer::new(move || {
+    let server = HttpServer::new(move || {
         App::new()
             .wrap_fn(|req, srv| {
                 let span = if let Some(rid) = req.headers().get("X-Request-Id") {
@@ -321,9 +322,20 @@ pub async fn run_http_server(
             .route("/report", web::post().to(report))
             .build()
     })
+    .disable_signals()
+    .shutdown_timeout(crate::SERVER_DRAIN_TIMEOUT.as_secs())
     .bind(address)?
-    .run()
-    .await
+    .run();
+    let handle = server.handle();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        _ = shutdown => {
+            // Stop the HTTP listener without stopping the shared Actix runtime.
+            let (result, ()) = tokio::join!(&mut server, handle.stop(true));
+            result
+        }
+    }
 }
 
 #[cfg(test)]
