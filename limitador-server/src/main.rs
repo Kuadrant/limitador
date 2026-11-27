@@ -27,8 +27,9 @@ use limitador::limit::{Expression, Limit};
 use limitador::reservation::ReservationLimits;
 use limitador::storage::disk::DiskStorage;
 use limitador::storage::redis::{
-    AsyncRedisStorage, CachedRedisStorage, DEFAULT_BATCH_SIZE, DEFAULT_FLUSHING_PERIOD_SEC,
-    DEFAULT_MAX_CACHED_COUNTERS, DEFAULT_RESPONSE_TIMEOUT_MS,
+    AsyncRedisStorage, CachedRedisHealth, CachedRedisStorage, CachedRedisSubscription,
+    DEFAULT_BATCH_SIZE, DEFAULT_FLUSHING_PERIOD_SEC, DEFAULT_MAX_CACHED_COUNTERS,
+    DEFAULT_RESPONSE_TIMEOUT_MS,
 };
 #[cfg(feature = "distributed_storage")]
 use limitador::storage::DistributedInMemoryStorage;
@@ -48,14 +49,16 @@ use prometheus_metrics::PrometheusMetrics;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use std::{env, process};
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio::time::{timeout_at, Instant};
 use tracing::level_filters::LevelFilter;
 use tracing::Subscriber;
@@ -97,12 +100,22 @@ impl From<LimitadorError> for LimitadorServerError {
 
 impl Limiter {
     pub async fn new(config: Configuration) -> Result<Self, LimitadorServerError> {
+        Self::new_with_health(config)
+            .await
+            .map(|(limiter, _)| limiter)
+    }
+
+    async fn new_with_health(
+        config: Configuration,
+    ) -> Result<(Self, Option<CachedRedisSubscription>), LimitadorServerError> {
         let reservation_limits = ReservationLimits {
             max_fraction: config.max_reservation_fraction,
             max_ttl: config.max_reservation_ttl,
         };
         let rate_limiter = match config.storage {
-            StorageConfiguration::Redis(cfg) => Self::redis_limiter(cfg, reservation_limits).await,
+            StorageConfiguration::Redis(cfg) => {
+                return Ok(Self::redis_limiter(cfg, reservation_limits).await)
+            }
             StorageConfiguration::InMemory(cfg) => Self::in_memory_limiter(cfg, reservation_limits),
             #[cfg(feature = "distributed_storage")]
             StorageConfiguration::Distributed(cfg) => {
@@ -111,34 +124,42 @@ impl Limiter {
             StorageConfiguration::Disk(cfg) => Self::disk_limiter(cfg, reservation_limits),
         };
 
-        Ok(rate_limiter)
+        Ok((rate_limiter, None))
     }
 
     async fn redis_limiter(
         cfg: RedisStorageConfiguration,
         reservation_limits: ReservationLimits,
-    ) -> Self {
-        let storage = Self::storage_using_redis(cfg).await;
+    ) -> (Self, Option<CachedRedisSubscription>) {
+        let (storage, health) = Self::storage_using_redis(cfg).await;
         let rate_limiter_builder =
             AsyncRateLimiterBuilder::new(storage).reservation_limits(reservation_limits);
 
-        Self::Async(rate_limiter_builder.build())
+        (Self::Async(rate_limiter_builder.build()), health)
     }
 
-    async fn storage_using_redis(cfg: RedisStorageConfiguration) -> AsyncStorage {
-        let counters = Self::redis_counter_storage(&cfg)
+    async fn storage_using_redis(
+        cfg: RedisStorageConfiguration,
+    ) -> (AsyncStorage, Option<CachedRedisSubscription>) {
+        let (counters, health) = Self::redis_counter_storage(&cfg)
             .await
             .unwrap_or_else(|err| {
                 let redacted_redis_url = redacted_url(cfg.url);
                 eprintln!("Failed to connect to Redis at {redacted_redis_url}: {err}");
                 process::exit(1)
             });
-        AsyncStorage::with_counter_storage(counters)
+        (AsyncStorage::with_counter_storage(counters), health)
     }
 
     async fn redis_counter_storage(
         cfg: &RedisStorageConfiguration,
-    ) -> Result<Box<dyn AsyncCounterStorage>, limitador::storage::StorageErr> {
+    ) -> Result<
+        (
+            Box<dyn AsyncCounterStorage>,
+            Option<CachedRedisSubscription>,
+        ),
+        limitador::storage::StorageErr,
+    > {
         let provider = Arc::new(Self::connect_redis(cfg).await?);
         if let Some(cache) = &cfg.cache {
             let storage = CachedRedisStorage::builder_with_provider(provider)
@@ -147,11 +168,12 @@ impl Limiter {
                 .max_cached_counters(cache.max_counters)
                 .build_with_preloaded_scripts()
                 .await?;
-            Ok(Box::new(storage))
+            let health = storage.subscribe();
+            Ok((Box::new(storage), Some(health)))
         } else {
             let storage = AsyncRedisStorage::from_provider(provider);
             storage.preload_scripts().await?;
-            Ok(Box::new(storage))
+            Ok((Box::new(storage), None))
         }
     }
 
@@ -314,8 +336,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         disable_reservations: config.disable_reservations,
     };
 
-    let rate_limiter: Arc<Limiter> = match Limiter::new(config).await {
-        Ok(limiter) => Arc::new(limiter),
+    let (rate_limiter, health) = match Limiter::new_with_health(config).await {
+        Ok((limiter, health)) => (Arc::new(limiter), health),
         Err(e) => {
             eprintln!("Error: {e}");
             process::exit(1)
@@ -371,6 +393,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let status_updater = Arc::clone(&status);
     let metrics = prometheus_metrics.clone();
 
+    let reloads = Arc::new(ReloadTasks(Mutex::new(Some(JoinSet::new()))));
+    let watcher_reloads = reloads.clone();
     let mut watcher = RecommendedWatcher::new(
         move |result: Result<Event, Error>| match result {
             Ok(ref event) => {
@@ -386,7 +410,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let status_updater = Arc::clone(&status_updater);
                                     let limit_cfg = limit_cfg.clone();
 
-                                    handle.spawn(async move {
+                                    watcher_reloads.spawn(&handle, async move {
                                         match limiter.load_limits_from_file(&limit_cfg).await {
                                             Ok(_) => {
                                                 status_updater.write().unwrap().config_success();
@@ -411,7 +435,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             let metrics = metrics.clone();
                                             let labels_cfg = labels_cfg.clone();
 
-                                            handle.spawn(async move {
+                                            watcher_reloads.spawn(&handle, async move {
                                                 match parse_custom_labels_file(&labels_cfg).await {
                                                     Ok(labels) => {
                                                         match metrics.set_custom_labels(labels) {
@@ -489,40 +513,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Envoy RLS server starting on {}", envoy_rls_address);
     info!("HTTP server starting on {}", http_api_address);
     let mut listener_stopped = stop.subscribe();
-    let servers = async {
-        tokio::join!(
-            async {
-                let result = grpc.await;
-                begin_server_shutdown(&stop);
-                result
-            },
-            async {
-                let result = http.await;
-                begin_server_shutdown(&stop);
-                result
-            }
-        )
-    };
+    let servers = join_listeners(grpc, http, &stop);
     tokio::pin!(servers);
-    let (signal_result, stopped_servers) = tokio::select! {
-        results = &mut servers => (Ok(()), Some(results)),
+    let (trigger, stopped_servers) = tokio::select! {
+        results = &mut servers => (Err(std::io::Error::other("listeners stopped unexpectedly")), Some(results)),
         result = signal => (result, None),
-        _ = listener_stopped.wait_for(|phase| *phase != ShutdownPhase::NotStarted) => (Ok(()), None),
+        _ = listener_stopped.wait_for(|phase| *phase != ShutdownPhase::NotStarted) => (Err(std::io::Error::other("listener stopped unexpectedly")), None),
+        result = cache_failure(health) => (Err(result), None),
     };
+    let mut reloads = reloads.close();
     drop(watcher);
     let deadline = Instant::now() + SERVER_DRAIN_TIMEOUT;
     begin_server_shutdown(&stop);
-    let (grpc_result, http_result) = match stopped_servers {
-        Some(results) => results,
-        None => match timeout_at(deadline, &mut servers).await {
-            Ok(results) => results,
-            Err(_) => {
-                tracing::warn!("Listener drain deadline elapsed");
-                stop.send_replace(ShutdownPhase::Forcing);
-                servers.await
+    let ((grpc_result, http_result), ()) = tokio::join!(
+        async {
+            match stopped_servers {
+                Some(results) => results,
+                None => match timeout_at(deadline, &mut servers).await {
+                    Ok(results) => results,
+                    Err(_) => {
+                        tracing::warn!("Listener drain deadline elapsed");
+                        stop.send_replace(ShutdownPhase::Forcing);
+                        servers.await
+                    }
+                },
             }
         },
-    };
+        drain_reloads(&mut reloads, deadline)
+    );
     let drain_result = match rate_limiter.as_ref() {
         Limiter::Async(limiter) => limiter.shutdown(Duration::from_secs(5)).await,
         Limiter::Blocking(_) => Ok(()),
@@ -533,7 +551,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     http_result?;
     grpc_result?;
     drain_result?;
-    signal_result?;
+    trigger?;
     Ok(())
 }
 
@@ -552,6 +570,72 @@ fn begin_server_shutdown(stop: &watch::Sender<ShutdownPhase>) {
         *phase = ShutdownPhase::Draining;
         true
     });
+}
+
+async fn join_listeners<E>(
+    grpc: impl Future<Output = Result<(), E>>,
+    http: impl Future<Output = std::io::Result<()>>,
+    stop: &watch::Sender<ShutdownPhase>,
+) -> (Result<(), E>, std::io::Result<()>) {
+    tokio::join!(
+        async {
+            let result = grpc.await;
+            begin_server_shutdown(stop);
+            result
+        },
+        async {
+            let result = http.await;
+            begin_server_shutdown(stop);
+            result
+        }
+    )
+}
+
+struct ReloadTasks(Mutex<Option<JoinSet<()>>>);
+
+impl ReloadTasks {
+    fn spawn(&self, runtime: &Handle, task: impl Future<Output = ()> + Send + 'static) {
+        let mut guard = self.0.lock().unwrap();
+        if let Some(tasks) = guard.as_mut() {
+            while let Some(result) = tasks.try_join_next() {
+                if let Err(error) = result {
+                    error!(%error, "Reload task failed");
+                }
+            }
+            tasks.spawn_on(task, runtime);
+        }
+    }
+    fn close(&self) -> JoinSet<()> {
+        self.0.lock().unwrap().take().unwrap_or_default()
+    }
+}
+
+async fn drain_reloads(tasks: &mut JoinSet<()>, deadline: Instant) {
+    let drain = async {
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result {
+                error!(%error, "Reload task failed");
+            }
+        }
+    };
+    if timeout_at(deadline, drain).await.is_err() {
+        tracing::warn!(tasks = tasks.len(), "Aborting unfinished reload tasks");
+        tasks.abort_all();
+    }
+}
+
+async fn cache_failure(health: Option<CachedRedisSubscription>) -> std::io::Error {
+    let Some(mut health) = health else {
+        return std::future::pending().await;
+    };
+    loop {
+        if let CachedRedisHealth::Failed(error) = health.current() {
+            return std::io::Error::other(error);
+        }
+        if health.changed().await.is_none() {
+            return std::io::Error::other("cached Redis worker health subscription closed");
+        }
+    }
 }
 
 async fn parse_custom_labels_file(path: &Path) -> Result<HashMap<String, Expression>, String> {
@@ -1157,4 +1241,117 @@ where
         .with_tracer(tracer)
         .with_context_activation(false)
         .with_filter(level.max(LevelFilter::INFO))
+}
+
+#[cfg(test)]
+mod supervision_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Dropped(Arc<AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_reload_is_joined_and_registration_stays_closed() {
+        let reloads = ReloadTasks(Mutex::new(Some(JoinSet::new())));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(dropped.clone());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        reloads.spawn(&Handle::current(), async move {
+            let _guard = guard;
+            started.send(()).unwrap();
+            finished.await.unwrap();
+        });
+        ready.await.unwrap();
+        let mut tasks = reloads.close();
+        let rejected = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(rejected.clone());
+        reloads.spawn(&Handle::current(), async move {
+            drop(guard);
+        });
+        assert!(rejected.load(Ordering::SeqCst));
+        assert!(!dropped.load(Ordering::SeqCst));
+        finish.send(()).unwrap();
+        drain_reloads(&mut tasks, Instant::now() + SERVER_DRAIN_TIMEOUT).await;
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn first_listener_exit_signals_shutdown_before_the_other_finishes() {
+        let (stop, mut stopped) = watch::channel(ShutdownPhase::NotStarted);
+        let grpc = async { Err(std::io::Error::other("bind failed")) };
+        let http = std::future::pending();
+        let joined = join_listeners(grpc, http, &stop);
+        tokio::pin!(joined);
+        tokio::select! {
+            _ = &mut joined => panic!("second listener has not stopped"),
+            result = stopped.wait_for(|phase| *phase == ShutdownPhase::Draining) => { assert!(result.is_ok()); }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_cache_failure_triggers_supervision_without_another_request() {
+        use limitador::storage::redis::{AsyncRedisConnection, AsyncRedisConnectionProvider};
+        use limitador::storage::StorageErr;
+        struct ClosedPool;
+        #[tonic::async_trait]
+        impl AsyncRedisConnectionProvider for ClosedPool {
+            async fn acquire(&self) -> Result<AsyncRedisConnection<'_>, StorageErr> {
+                Err(StorageErr::with_source(
+                    "pool closed",
+                    std::io::Error::other("test cause"),
+                    false,
+                ))
+            }
+        }
+        let storage = CachedRedisStorage::builder_with_provider(Arc::new(ClosedPool))
+            .batch_size(1)
+            .build()
+            .unwrap();
+        let health = storage.subscribe();
+        let limit = Limit::new("health", 10, 60, vec![], Vec::<Expression>::new());
+        let counter = Counter::new(limit, &limitador::limit::Context::default())
+            .unwrap()
+            .unwrap();
+        storage.update_counter(&counter, 1).await.unwrap();
+        let failure = tokio::time::timeout(Duration::from_secs(1), cache_failure(Some(health)))
+            .await
+            .expect("terminal worker failure must wake server supervision");
+        assert!(failure.to_string().contains("pool closed"));
+        assert!(storage.shutdown(Duration::from_secs(1)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ordinary_reload_drain_completes() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async {});
+        drain_reloads(&mut tasks, Instant::now() + SERVER_DRAIN_TIMEOUT).await;
+        assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_drain_aborts_a_stalled_task_at_the_deadline() {
+        let mut tasks = JoinSet::new();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+
+        drain_reloads(&mut tasks, Instant::now()).await;
+
+        let error = tokio::time::timeout(Duration::from_secs(1), tasks.join_next())
+            .await
+            .expect("stalled reload should be aborted")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is_cancelled());
+    }
 }
