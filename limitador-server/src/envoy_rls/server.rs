@@ -1,7 +1,11 @@
 use opentelemetry::global;
 use opentelemetry::propagation::Extractor;
 use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 
 use super::kuadrant_service::KuadrantService;
 use crate::envoy_rls::server::envoy::config::core::v3::HeaderValue;
@@ -13,11 +17,16 @@ use crate::envoy_rls::server::envoy::service::ratelimit::v3::{
     RateLimitRequest, RateLimitResponse,
 };
 use crate::prometheus_metrics::PrometheusMetrics;
-use crate::Limiter;
+use crate::{Limiter, ShutdownPhase};
 use limitador::limit::Context;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio_stream::StreamExt;
 use tonic::body::Body;
 use tonic::codegen::http::HeaderMap;
-use tonic::{async_trait, transport, transport::Server, Request, Response, Status};
+use tonic::transport::server::{Connected, TcpIncoming};
+use tonic::{async_trait, transport::Server, Request, Response, Status};
 use tonic_middleware::{Middleware, MiddlewareLayer, ServiceBound};
 use tracing::{Instrument, Level, Span};
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
@@ -257,7 +266,8 @@ pub async fn run_envoy_rls_server(
     metrics: Arc<PrometheusMetrics>,
     grpc_reflection_service: bool,
     reservation_config: ReservationConfig,
-) -> Result<(), transport::Error> {
+    mut shutdown: watch::Receiver<ShutdownPhase>,
+) -> io::Result<()> {
     let rate_limiter =
         MyRateLimiter::new(limiter.clone(), rate_limit_headers.clone(), metrics.clone());
     let envoy_server = RateLimitServiceServer::new(rate_limiter);
@@ -284,13 +294,93 @@ pub async fn run_envoy_rls_server(
         ),
     };
 
+    let incoming = TcpIncoming::bind(address.parse().map_err(io::Error::other)?)?;
+    let incoming = shutdown_aware_connections(incoming, shutdown.clone());
     Server::builder()
         .layer(MiddlewareLayer::new(RequestIdMiddleware))
         .add_service(envoy_server)
         .add_service(kuadrant_server)
         .add_optional_service(reflection_service)
-        .serve(address.parse().unwrap())
+        .serve_with_incoming_shutdown(incoming, async move {
+            let _ = shutdown
+                .wait_for(|phase| *phase != ShutdownPhase::NotStarted)
+                .await;
+        })
         .await
+        .map_err(io::Error::other)
+}
+
+fn shutdown_aware_connections(
+    incoming: TcpIncoming,
+    shutdown: watch::Receiver<ShutdownPhase>,
+) -> impl tokio_stream::Stream<Item = io::Result<GrpcConnection>> {
+    incoming.with_nodelay(Some(true)).map(move |connection| {
+        let mut shutdown = shutdown.clone();
+        connection.map(|stream| GrpcConnection {
+            stream,
+            force_shutdown: Some(Box::pin(async move {
+                let _ = shutdown
+                    .wait_for(|phase| *phase == ShutdownPhase::Forcing)
+                    .await;
+            })),
+        })
+    })
+}
+
+struct GrpcConnection {
+    stream: TcpStream,
+    force_shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl GrpcConnection {
+    fn check_shutdown(&mut self, cx: &mut TaskContext<'_>) -> io::Result<()> {
+        if let Some(shutdown) = &mut self.force_shutdown {
+            if shutdown.as_mut().poll(cx).is_pending() {
+                return Ok(());
+            }
+            self.force_shutdown = None;
+        }
+        Err(io::ErrorKind::ConnectionAborted.into())
+    }
+}
+
+impl Connected for GrpcConnection {
+    type ConnectInfo = <TcpStream as Connected>::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.stream.connect_info()
+    }
+}
+
+impl AsyncRead for GrpcConnection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.check_shutdown(cx)?;
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GrpcConnection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check_shutdown(cx)?;
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.check_shutdown(cx)?;
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -341,6 +431,70 @@ pub mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn forced_shutdown_closes_an_open_reflection_stream() {
+        use std::time::Duration;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic_reflection::pb::v1::{
+            server_reflection_client::ServerReflectionClient,
+            server_reflection_request::MessageRequest, ServerReflectionRequest,
+        };
+
+        let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = incoming.local_addr().unwrap();
+        let (stop, mut shutdown) = watch::channel(ShutdownPhase::NotStarted);
+        let incoming = shutdown_aware_connections(incoming, shutdown.clone());
+        let reflection = tonic_reflection::server::Builder::configure()
+            .build_v1()
+            .unwrap();
+        let mut server = tokio::spawn(
+            Server::builder()
+                .add_service(reflection)
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = shutdown
+                        .wait_for(|phase| *phase != ShutdownPhase::NotStarted)
+                        .await;
+                }),
+        );
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect_timeout(Duration::from_secs(2))
+            .connect()
+            .await
+            .unwrap();
+        let mut client = ServerReflectionClient::new(channel);
+        let (requests, stream) = tokio::sync::mpsc::channel(1);
+        requests
+            .send(ServerReflectionRequest {
+                host: String::new(),
+                message_request: Some(MessageRequest::ListServices(String::new())),
+            })
+            .await
+            .unwrap();
+        let mut responses = client
+            .server_reflection_info(ReceiverStream::new(stream))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(responses.message().await.unwrap().is_some());
+
+        stop.send_replace(ShutdownPhase::Draining);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut server)
+                .await
+                .is_err(),
+            "an open reflection stream should keep graceful shutdown pending"
+        );
+        stop.send_replace(ShutdownPhase::Forcing);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("forced shutdown should close the connection")
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(responses.message().await, Ok(Some(_))));
+    }
 
     fn header_value(key: &str, value: &str) -> HeaderValue {
         HeaderValue {
