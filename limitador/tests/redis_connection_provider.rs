@@ -2,15 +2,20 @@
 
 use async_trait::async_trait;
 use deadpool::managed::{Manager, Metrics, Object, Pool, RecycleResult};
-use limitador::storage::redis::{AsyncRedisConnection, AsyncRedisConnectionProvider};
-use limitador::storage::StorageErr;
-use redis::aio::ConnectionLike;
+use limitador::counter::Counter;
+use limitador::limit::{Context, Expression, Limit};
+use limitador::storage::redis::{
+    AsyncRedisConnection, AsyncRedisConnectionProvider, AsyncRedisStorage, CachedRedisStorage,
+};
+use limitador::storage::{AsyncCounterStorage, StorageErr};
+use redis::aio::{ConnectionLike, MultiplexedConnection};
 use redis::{Cmd, Pipeline, RedisFuture, Value};
 use redis_test::{MockCmd, MockRedisConnection};
 use std::cell::Cell;
 use std::error::Error;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 struct MockManager;
 
@@ -30,8 +35,8 @@ impl Manager for MockManager {
     }
 }
 
-struct PoolProvider {
-    pool: Pool<MockManager>,
+struct PoolProvider<M: Manager = MockManager> {
+    pool: Pool<M>,
 }
 
 impl PoolProvider {
@@ -42,13 +47,13 @@ impl PoolProvider {
     }
 }
 
-struct PooledConnection<'a> {
-    guard: Object<MockManager>,
-    _provider: &'a PoolProvider,
+struct PooledConnection<'a, M: Manager> {
+    guard: Object<M>,
+    _provider: &'a PoolProvider<M>,
     _not_sync: Cell<()>,
 }
 
-impl ConnectionLike for PooledConnection<'_> {
+impl<M: Manager<Type: ConnectionLike>> ConnectionLike for PooledConnection<'_, M> {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
         self.guard.req_packed_command(cmd)
     }
@@ -68,7 +73,11 @@ impl ConnectionLike for PooledConnection<'_> {
 }
 
 #[async_trait]
-impl AsyncRedisConnectionProvider for PoolProvider {
+impl<M> AsyncRedisConnectionProvider for PoolProvider<M>
+where
+    M: Manager<Type: ConnectionLike>,
+    M::Error: Error + Send + Sync + 'static,
+{
     async fn acquire(&self) -> Result<AsyncRedisConnection<'_>, StorageErr> {
         let guard =
             self.pool.get().await.map_err(|error| {
@@ -179,4 +188,70 @@ fn external_error_preserves_message_cause_and_classification() {
             io::ErrorKind::TimedOut
         );
     }
+}
+
+struct LiveManager(redis::Client);
+
+impl Manager for LiveManager {
+    type Type = MultiplexedConnection;
+    type Error = redis::RedisError;
+
+    async fn create(&self) -> Result<Self::Type, Self::Error> {
+        self.0.get_multiplexed_async_connection().await
+    }
+
+    async fn recycle(&self, _: &mut Self::Type, _: &Metrics) -> RecycleResult<Self::Error> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cached_worker_and_foreground_share_one_pool_slot() {
+    let client = redis::Client::open("redis://127.0.0.1:6379").unwrap();
+    let provider = Arc::new(PoolProvider {
+        pool: Pool::builder(LiveManager(client))
+            .max_size(1)
+            .build()
+            .unwrap(),
+    });
+    let cached = CachedRedisStorage::builder_with_provider(provider.clone())
+        .batch_size(1)
+        .build()
+        .unwrap();
+    let ordinary = AsyncRedisStorage::from_provider(provider.clone());
+    let counter = Counter::new(
+        Limit::new(
+            uuid::Uuid::new_v4().to_string(),
+            10,
+            60,
+            vec![],
+            Vec::<Expression>::new(),
+        ),
+        &Context::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let held = provider.acquire().await.unwrap();
+    cached.update_counter(&counter, 3).await.unwrap();
+    let mut foreground = std::pin::pin!(ordinary.is_within_limits(&counter, 0));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+            assert!(foreground.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        while provider.pool.status().waiting != 2 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        assert!(foreground.await.unwrap());
+        cached.shutdown(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(provider.pool.status().available, 1);
+        assert!(ordinary.is_within_limits(&counter, 7).await.unwrap());
+        assert!(!ordinary.is_within_limits(&counter, 8).await.unwrap());
+    })
+    .await
+    .expect("foreground and flush must both make progress with one lease");
 }
