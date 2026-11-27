@@ -1,3 +1,22 @@
+use redis::aio::ConnectionLike;
+use redis::RedisError;
+
+pub(super) const ASYNC_SCRIPTS: [&str; 3] =
+    [SCRIPT_UPDATE_COUNTER, VALUES_AND_TTLS, SCRIPT_RESERVE];
+
+pub(super) async fn load_scripts<'a>(
+    connection: &mut impl ConnectionLike,
+    scripts: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RedisError> {
+    for source in scripts {
+        redis::Script::new(source)
+            .prepare_invoke()
+            .load_async(connection)
+            .await?;
+    }
+    Ok(())
+}
+
 // Redis Lua scripts. Ref: https://redis.io/commands/eval
 //
 // The calls made in some scripts could also be run in a MULTI/EXEC. However,

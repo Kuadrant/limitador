@@ -97,7 +97,7 @@ impl CachedCounterValue {
         }
     }
 
-    fn no_pending_writes(&self) -> bool {
+    pub(super) fn no_pending_writes(&self) -> bool {
         let start = self.initial_value.load(Ordering::SeqCst);
         let value = self.value.value_at(SystemTime::now());
         value.checked_sub(start).unwrap_or(value) == 0
@@ -256,6 +256,10 @@ impl Batcher {
                 }
             }
         }
+    }
+
+    pub(super) fn flush_interval(&self) -> Duration {
+        self.interval
     }
 
     fn batch_ready(&self, size: usize) -> bool {
