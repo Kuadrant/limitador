@@ -16,7 +16,7 @@ edition = "2021"
 default = ["disk_storage", "redis_storage"]
 disk_storage = ["rocksdb"]
 distributed_storage = ["tokio", "tokio-stream", "h2", "base64", "tonic", "prost", "prost-types"]
-redis_storage = ["redis", "r2d2", "tokio", "dep:rustls"]
+redis_storage = ["redis", "r2d2", "tokio", "dep:rustls", "dep:backon"]
 
 [dependencies]
 moka = { version = "0.12", features = ["sync"] }
@@ -39,6 +39,7 @@ redis = { version = "1.7", optional = true, default-features = false, features =
 ] }
 rustls = { version = "0.23.46", optional = true, default-features = false, features = ["std", "tls12"] }
 r2d2 = { version = "0.8", optional = true }
+backon = { version = "1.6", default-features = false, features = ["std"], optional = true }
 tokio = { version = "1", optional = true, features = [
     "rt-multi-thread",
     "macros",

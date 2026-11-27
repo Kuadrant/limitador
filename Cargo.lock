@@ -1934,6 +1934,7 @@ name = "limitador"
 version = "0.16.0-dev"
 dependencies = [
  "async-trait",
+ "backon",
  "base64",
  "cel",
  "cfg-if",

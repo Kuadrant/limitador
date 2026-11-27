@@ -149,6 +149,7 @@ pub struct Batcher {
     counter_inserted: Notify,
     interval: Duration,
     priority_flush: AtomicBool,
+    drain: DrainState,
     limiter: Semaphore,
 }
 
@@ -166,6 +167,7 @@ impl Batcher {
             counter_inserted: Notify::new(),
             interval: period,
             priority_flush: AtomicBool::new(false),
+            drain: DrainState::default(),
             limiter: Semaphore::new(max_cached_counters),
         }
     }
@@ -276,8 +278,32 @@ impl Batcher {
         }
     }
 
+    pub fn flush_interval(&self) -> Duration {
+        self.interval
+    }
+
+    pub fn start_draining(&self) {
+        self.drain.start();
+        self.notifier.notify_one();
+    }
+
+    pub(super) async fn wait_before_retry(&self, delay: Duration) {
+        self.drain.wait_before_retry(delay).await;
+    }
+
+    pub fn finish_draining(&self) {
+        self.drain.finish();
+        self.notifier.notify_one();
+    }
+
+    pub fn is_drained(&self) -> bool {
+        self.drain.is_finished() && self.updates.is_empty()
+    }
+
     fn batch_ready(&self, size: usize) -> bool {
-        self.updates.len() >= size
+        self.drain.is_finished()
+            || (self.drain.is_started() && !self.updates.is_empty())
+            || self.updates.len() >= size
             || self
                 .priority_flush
                 .compare_exchange(true, false, Ordering::Release, Ordering::Acquire)
@@ -288,6 +314,40 @@ impl Batcher {
 impl Default for Batcher {
     fn default() -> Self {
         Self::new(Duration::from_millis(100), DEFAULT_MAX_CACHED_COUNTERS)
+    }
+}
+
+#[derive(Default)]
+struct DrainState {
+    started: AtomicBool,
+    finished: AtomicBool,
+    started_notification: Notify,
+}
+
+impl DrainState {
+    fn start(&self) {
+        if !self.started.swap(true, Ordering::Release) {
+            self.started_notification.notify_one();
+        }
+    }
+
+    fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
+
+    fn is_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    async fn wait_before_retry(&self, delay: Duration) {
+        select! {
+            _ = tokio::time::sleep(delay) => {},
+            _ = self.started_notification.notified() => {},
+        }
     }
 }
 
@@ -600,6 +660,33 @@ mod tests {
         use crate::storage::redis::counters_cache::tests::test_counter;
         use crate::storage::redis::counters_cache::{Batcher, CachedCounterValue};
         use crate::storage::redis::DEFAULT_MAX_CACHED_COUNTERS;
+
+        #[tokio::test]
+        async fn starting_drain_interrupts_retry_backoff_once() {
+            use std::future::{poll_fn, Future};
+            use std::task::Poll;
+
+            let delay = Duration::from_secs(60);
+            let batcher = Batcher::new(delay, 1);
+            let mut retry = std::pin::pin!(batcher.wait_before_retry(delay));
+            poll_fn(|cx| {
+                assert!(retry.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            batcher.start_draining();
+            tokio::time::timeout(Duration::from_secs(1), retry)
+                .await
+                .expect("starting shutdown must wake the retry");
+
+            let mut retry = std::pin::pin!(batcher.wait_before_retry(delay));
+            poll_fn(|cx| {
+                assert!(retry.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
 
         #[tokio::test]
         async fn waiting_for_capacity_does_not_lock_the_batch() {

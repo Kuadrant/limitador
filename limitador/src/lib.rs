@@ -680,6 +680,12 @@ impl RateLimiter {
 // to remove this duplication.
 
 impl AsyncRateLimiter {
+    /// Drain and stop backend write-behind work. See [`AsyncCounterStorage::shutdown`].
+    pub async fn shutdown(&self, timeout: Duration) -> LimitadorResult<()> {
+        self.storage.shutdown(timeout).await?;
+        Ok(())
+    }
+
     pub fn new_with_storage(storage: Box<dyn AsyncCounterStorage>) -> Self {
         Self {
             storage: AsyncStorage::with_counter_storage(storage),
