@@ -47,6 +47,8 @@ use tracing::{error, info, info_span, warn, Instrument};
 
 /// Operations return an error after a terminal flush-worker failure.
 /// Await [`AsyncCounterStorage::shutdown`] to drain pending writes before stopping.
+/// Lost write replies are logged and discarded without replay; serving continues.
+/// Shutdown drains remaining work, not a guarantee that discarded writes reached Redis.
 /// Dropping storage cancels the worker without guaranteeing a flush.
 /// Shut down before stopping the Tokio runtime serving this storage.
 pub struct CachedRedisStorage {
@@ -181,7 +183,7 @@ impl AsyncCounterStorage for CachedRedisStorage {
     // Local-memory only (see `LocalReservationRegistry`'s docs): admission is checked against
     // this instance's own cached view of each counter. A cache miss can't just default to 0.
     // Unlike `check_and_update` - which writes on every admitted call, so a wrong guess is
-    // corrected in full by the very next flush (`apply_remote_delta` folds in whatever Redis has
+    // reconciled by an acknowledged flush (`apply_remote_delta` folds in whatever Redis has
     // beyond what we last accounted for, not just incremental drift) - `reserve` never writes to
     // this cache, so nothing reconciles a wrong guess afterward. And unlike a read-only `check`,
     // whose decision is discarded, an under-estimate here is admitted as a real hold in
@@ -555,12 +557,23 @@ impl CachedRedisStorageProviderBuilder {
 
 type CounterUpdates = Vec<(Counter, u64, u64, SystemTime)>;
 
+#[derive(Debug)]
+enum BatchUpdate {
+    Applied(CounterUpdates),
+    Uncertain(StorageErr),
+}
+
+#[derive(Debug)]
+enum BatchError {
+    Preparation(CounterUpdates, StorageErr),
+    Terminal(StorageErr),
+}
+
 async fn update_counters<C: ConnectionLike>(
     redis_conn: &mut C,
     counters_and_deltas: HashMap<Counter, Arc<CachedCounterValue>>,
-) -> Result<CounterUpdates, (CounterUpdates, StorageErr)> {
+) -> Result<BatchUpdate, BatchError> {
     let redis_script = redis::Script::new(BATCH_UPDATE_COUNTERS);
-    let mut script_invocation = redis_script.prepare_invoke();
 
     let res = if counters_and_deltas.is_empty() {
         Default::default()
@@ -572,37 +585,59 @@ async fn update_counters<C: ConnectionLike>(
             let (delta, last_value_from_redis) = match value.pending_writes_and_value() {
                 Ok(pending) => pending,
                 Err(()) => {
-                    return Err((
-                        res,
-                        StorageErr::internal(
-                            "cached counter changed while collecting pending writes",
-                        ),
-                    ))
+                    return Err(BatchError::Terminal(StorageErr::internal(
+                        "cached counter changed while collecting pending writes",
+                    )))
                 }
             };
             if delta > 0 {
-                script_invocation.key(key_for_counter(&counter));
-                script_invocation.key(key_for_counters_of_limit(counter.limit()));
-                script_invocation.arg(counter.window().as_secs());
-                script_invocation.arg(delta);
                 // We need to store the counter in the actual order we are sending it to the script
                 res.push((counter, last_value_from_redis, delta, UNIX_EPOCH));
             }
         }
 
         if res.is_empty() {
-            return Ok(res);
+            return Ok(BatchUpdate::Applied(res));
         }
 
-        // The redis crate is not working with tables, thus the response will be a Vec of counter values
-        let script_res: Vec<i64> = match script_invocation
-            .invoke_async(redis_conn)
+        let mut command = redis::cmd("EVALSHA");
+        command.arg(redis_script.get_hash()).arg(res.len() * 2);
+        for (counter, _, _, _) in &res {
+            command.arg(key_for_counter(counter));
+            command.arg(key_for_counters_of_limit(counter.limit()));
+        }
+        for (counter, _, delta, _) in &res {
+            command.arg(counter.window().as_secs()).arg(*delta);
+        }
+        let mut reply = command
+            .query_async::<Vec<i64>>(redis_conn)
             .instrument(info_span!("datastore"))
-            .await
+            .await;
+        if reply
+            .as_ref()
+            .is_err_and(|error| error.kind() == ErrorKind::Server(redis::ServerErrorKind::NoScript))
         {
-            Ok(res) => res,
-            Err(err) => {
-                return Err((res, err.into()));
+            // NOSCRIPT proves no mutation occurred. Loading is preparation, so a
+            // failed load can restore this snapshot for the existing safe retry.
+            if let Err(error) = load_scripts(redis_conn, [BATCH_UPDATE_COUNTERS]).await {
+                return Err(BatchError::Preparation(res, error.into()));
+            }
+            reply = command
+                .query_async::<Vec<i64>>(redis_conn)
+                .instrument(info_span!("datastore"))
+                .await;
+        }
+        let script_res = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                let uncertain = error.is_timeout() || error.is_connection_dropped();
+                let error: StorageErr = error.into();
+                if uncertain {
+                    // The write may have applied. Keep its claimed watermark and
+                    // local usage, but never manufacture an authoritative reply.
+                    return Ok(BatchUpdate::Uncertain(error));
+                }
+                return Err(BatchError::Terminal(error));
             }
         };
 
@@ -612,7 +647,7 @@ async fn update_counters<C: ConnectionLike>(
                 redis::ErrorKind::UnexpectedReturnType,
                 "Redis batch script returned an unexpected number of values",
             ));
-            return Err((res, error.into()));
+            return Err(BatchError::Terminal(error.into()));
         }
 
         for ((_, val, delta, expires_at), &[remote_value, expiry_ms]) in res.iter_mut().zip(results)
@@ -625,12 +660,12 @@ async fn update_counters<C: ConnectionLike>(
         res
     };
 
-    Ok(res)
+    Ok(BatchUpdate::Applied(res))
 }
 
 enum FlushError {
     Acquire(StorageErr),
-    Update(CounterUpdates, StorageErr),
+    Update(BatchError),
 }
 
 /// Whether the next flush attempt needs to wait before retrying.
@@ -651,7 +686,7 @@ async fn flush_batcher_and_update_counters(
         .batcher()
         .consume(batch_size, |counters| async move {
             if counters.values().all(|value| value.no_pending_writes()) {
-                return Ok(Vec::new());
+                return Ok(BatchUpdate::Applied(Vec::new()));
             }
             if !partitioned.load(Ordering::Acquire) {
                 info!("Flushing {} counter updates", counters.len());
@@ -659,12 +694,12 @@ async fn flush_batcher_and_update_counters(
             let mut connection = provider.acquire().await.map_err(FlushError::Acquire)?;
             update_counters(&mut connection, counters)
                 .await
-                .map_err(|(updates, error)| FlushError::Update(updates, error))
+                .map_err(FlushError::Update)
         })
         .await;
 
     match result {
-        Ok(updates) => {
+        Ok(BatchUpdate::Applied(updates)) => {
             if !updates.is_empty() {
                 flip_partitioned(partitioned, false);
             }
@@ -672,13 +707,19 @@ async fn flush_batcher_and_update_counters(
                 cached_counters.apply_remote_delta(counter, new_value, remote_deltas, ttl);
             }
         }
+        Ok(BatchUpdate::Uncertain(error)) => {
+            flip_partitioned(partitioned, true);
+            warn!(%error, "Redis batch outcome unknown; discarding dispatched increments without replay; remote usage may be undercounted");
+        }
         Err(FlushError::Acquire(error)) if error.is_transient() => {
             if flip_partitioned(partitioned, true) {
                 warn!("Error acquiring Redis connection for flush: {}", error);
             }
             return Ok(Flushed::NoProgress);
         }
-        Err(FlushError::Update(updates, error)) if error.is_transient() => {
+        Err(FlushError::Update(BatchError::Preparation(updates, error)))
+            if error.is_transient() =>
+        {
             let new_partition = flip_partitioned(partitioned, true);
             if new_partition {
                 warn!("Error flushing {}", error);
@@ -700,7 +741,10 @@ async fn flush_batcher_and_update_counters(
             }
             return Ok(Flushed::NoProgress);
         }
-        Err(FlushError::Acquire(error) | FlushError::Update(_, error)) => return Err(error),
+        Err(
+            FlushError::Acquire(error)
+            | FlushError::Update(BatchError::Terminal(error) | BatchError::Preparation(_, error)),
+        ) => return Err(error),
     }
     Ok(Flushed::Progress)
 }
@@ -998,7 +1042,7 @@ mod tests {
         CachedCounterValue, CountersCache, CountersCacheBuilder,
     };
     use crate::storage::redis::redis_cached::{
-        flush_batcher_and_update_counters, update_counters, Flushed,
+        flush_batcher_and_update_counters, update_counters, BatchUpdate, Flushed,
     };
     use crate::storage::redis::{AsyncRedisConnection, AsyncRedisConnectionProvider};
     use crate::storage::redis::{AsyncRedisStorage, CachedRedisStorage};
@@ -1120,9 +1164,13 @@ mod tests {
             Ok(mock_response),
         )]);
 
-        let mut result = update_counters(&mut mock_client, counters_and_deltas)
-            .await
-            .unwrap();
+        let BatchUpdate::Applied(mut result) =
+            update_counters(&mut mock_client, counters_and_deltas)
+                .await
+                .unwrap()
+        else {
+            panic!("expected acknowledged updates");
+        };
 
         let (c, new_value, remote_increments, expire_at) = result.remove(0);
         assert_eq!(key_for_counter(&counter), key_for_counter(&c));
@@ -1211,7 +1259,97 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flush_batcher_reverts_on_err() {
+    async fn repeated_noscript_is_terminal_without_another_retry() {
+        use crate::storage::redis::scripts::BATCH_UPDATE_COUNTERS;
+        let counter = counter("repeated_noscript", 10);
+        let command = || {
+            let mut cmd = redis::cmd("EVALSHA");
+            cmd.arg("4ea27f5b6faf30153f9e26e4d685d40435f3cc1d")
+                .arg(2)
+                .arg(key_for_counter(&counter))
+                .arg(key_for_counters_of_limit(counter.limit()))
+                .arg(60)
+                .arg(3);
+            cmd
+        };
+        let no_script = || {
+            RedisError::from((
+                ErrorKind::Server(redis::ServerErrorKind::NoScript),
+                "missing script",
+            ))
+        };
+        let mut connection = MockRedisConnection::new(vec![
+            MockCmd::new(command(), Err::<Value, _>(no_script())),
+            MockCmd::new(
+                redis::cmd("SCRIPT").arg("LOAD").arg(BATCH_UPDATE_COUNTERS),
+                Ok("4ea27f5b6faf30153f9e26e4d685d40435f3cc1d"),
+            ),
+            MockCmd::new(command(), Err::<Value, _>(no_script())),
+        ])
+        .assert_all_commands_consumed();
+        let value = Arc::new(CachedCounterValue::from_authority(&counter, 0));
+        value.delta(&counter, 3);
+        let result = update_counters(&mut connection, HashMap::from([(counter, value)])).await;
+        let Err(super::BatchError::Terminal(error)) = result else {
+            panic!("expected terminal NOSCRIPT");
+        };
+        assert!(error.to_string().contains("missing script"));
+    }
+
+    #[tokio::test]
+    async fn script_loading_timeout_restores_only_undispatched_writes() {
+        use crate::storage::redis::scripts::BATCH_UPDATE_COUNTERS;
+        let counter = counter("safe_preparation", 10);
+        let command = || {
+            let mut cmd = redis::cmd("EVALSHA");
+            cmd.arg("4ea27f5b6faf30153f9e26e4d685d40435f3cc1d")
+                .arg(2)
+                .arg(key_for_counter(&counter))
+                .arg(key_for_counters_of_limit(counter.limit()))
+                .arg(60)
+                .arg(3);
+            cmd
+        };
+        let no_script = || {
+            RedisError::from((
+                ErrorKind::Server(redis::ServerErrorKind::NoScript),
+                "missing script",
+            ))
+        };
+        let expiry = (SystemTime::now() + Duration::from_secs(30))
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let connection = MockRedisConnection::new(vec![
+            MockCmd::new(command(), Err::<Value, _>(no_script())),
+            MockCmd::new(
+                redis::cmd("SCRIPT").arg("LOAD").arg(BATCH_UPDATE_COUNTERS),
+                Err::<Value, _>(io::Error::new(io::ErrorKind::TimedOut, "load timeout").into()),
+            ),
+            MockCmd::new(command(), Err::<Value, _>(no_script())),
+            MockCmd::new(
+                redis::cmd("SCRIPT").arg("LOAD").arg(BATCH_UPDATE_COUNTERS),
+                Ok("4ea27f5b6faf30153f9e26e4d685d40435f3cc1d"),
+            ),
+            MockCmd::new(command(), Ok(vec![Value::Int(3), Value::Int(expiry)])),
+        ])
+        .assert_all_commands_consumed();
+        let cache = CountersCacheBuilder::new().build(Duration::from_secs(60));
+        cache.increase_by(&counter, 3).await.unwrap();
+        let provider = TestProvider(connection);
+        let partitioned = AtomicBool::new(false);
+        flush_batcher_and_update_counters(&provider, &cache, &partitioned, 1)
+            .await
+            .unwrap();
+        assert_eq!(cache.get(&counter).unwrap().hits(&counter), 3);
+        flush_batcher_and_update_counters(&provider, &cache, &partitioned, 1)
+            .await
+            .unwrap();
+        assert_eq!(cache.get(&counter).unwrap().pending_writes(), Ok(0));
+    }
+
+    #[tokio::test]
+    async fn flush_batcher_discards_uncertain_writes_without_reconciling() {
         let map = HashMap::from([("app_id".to_string(), "foo".to_string())]);
         let ctx = map.into();
         let counter = Counter::new(
@@ -1243,7 +1381,11 @@ mod tests {
         let cache = CountersCacheBuilder::new().build(Duration::from_millis(10));
         let value = Arc::new(CachedCounterValue::from_authority(&counter, 2));
         value.delta(&counter, 3);
-        cache.batcher().add(counter.clone(), value).await.unwrap();
+        cache
+            .batcher()
+            .add(counter.clone(), value.clone())
+            .await
+            .unwrap();
 
         let cached_counters: Arc<CountersCache> = Arc::new(cache);
         let partitioned = Arc::new(AtomicBool::new(false));
@@ -1261,9 +1403,8 @@ mod tests {
         .await
         .unwrap();
 
-        let c = cached_counters.get(&counter).unwrap();
-        assert_eq!(c.hits(&counter), 5);
-        assert_eq!(c.pending_writes(), Ok(3));
+        assert_eq!(value.hits(&counter), 5);
+        assert_eq!(value.pending_writes(), Ok(0));
     }
 
     // Regression test: `update_counter` (Report/Commit's path) must be visible to `check`/
@@ -1536,6 +1677,7 @@ mod tests {
         use redis::{Pipeline, RedisFuture};
         use std::error::Error;
         use std::future::Future;
+        use std::sync::atomic::Ordering;
         use std::task::Poll;
 
         #[async_trait::async_trait]
@@ -1747,60 +1889,116 @@ mod tests {
             }
         }
 
-        #[tokio::test]
-        async fn transient_flush_error_retries_without_failing_storage() {
-            let counter = counter("transient_worker", 10);
-            let cache = Arc::new(CountersCacheBuilder::new().build(Duration::from_secs(60)));
-            cache.increase_by(&counter, 1).await.unwrap();
-            let command = || {
-                let mut command = redis::cmd("EVALSHA");
-                command
-                    .arg("4ea27f5b6faf30153f9e26e4d685d40435f3cc1d")
-                    .arg(2)
-                    .arg(key_for_counter(&counter))
-                    .arg(key_for_counters_of_limit(counter.limit()))
-                    .arg(60)
-                    .arg(1);
-                command
-            };
-            let expires_at = SystemTime::now()
-                .add(Duration::from_secs(30))
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as i64;
-            let connection = MockRedisConnection::new(vec![
-                MockCmd::new(
-                    command(),
-                    Err::<Value, _>(
-                        io::Error::new(io::ErrorKind::TimedOut, "temporary write failure").into(),
-                    ),
-                ),
-                MockCmd::new(command(), Ok(vec![Value::Int(8), Value::Int(expires_at)])),
-            ]);
-            let partitioned = Arc::new(AtomicBool::new(false));
-            let state = Arc::new(StorageState::default());
-            let worker = spawn_flush_worker(
-                Arc::new(TestProvider(connection)),
-                Arc::clone(&cache),
-                Arc::clone(&state),
-                Arc::clone(&partitioned),
-                1,
-            );
-            tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    state.check().unwrap();
-                    if cache.get(&counter).unwrap().hits(&counter) == 8 {
-                        break;
+        #[derive(Clone)]
+        struct LostReplyConnection {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            remote: Arc<std::sync::atomic::AtomicU64>,
+            dispatched: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            apply_first: bool,
+            counter: Counter,
+        }
+
+        impl ConnectionLike for LostReplyConnection {
+            fn req_packed_command<'a>(&'a mut self, command: &'a Cmd) -> RedisFuture<'a, Value> {
+                Box::pin(async move {
+                    let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                    assert!(call < 2, "uncertain increments must never be replayed");
+                    let delta = if call == 0 { 3 } else { 2 };
+                    let mut expected = redis::cmd("EVALSHA");
+                    expected
+                        .arg("4ea27f5b6faf30153f9e26e4d685d40435f3cc1d")
+                        .arg(2)
+                        .arg(key_for_counter(&self.counter))
+                        .arg(key_for_counters_of_limit(self.counter.limit()))
+                        .arg(60)
+                        .arg(delta);
+                    assert_eq!(command.get_packed_command(), expected.get_packed_command());
+                    if call == 0 {
+                        if self.apply_first {
+                            self.remote.fetch_add(delta, Ordering::SeqCst);
+                        }
+                        self.dispatched.notify_one();
+                        self.release.notified().await;
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "reply lost after dispatch",
+                        )
+                        .into());
                     }
-                    tokio::task::yield_now().await;
+                    let value = self.remote.fetch_add(delta, Ordering::SeqCst) + delta;
+                    let expiry = (SystemTime::now() + Duration::from_secs(30))
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64;
+                    Ok(Value::Array(vec![
+                        Value::Int(value as i64),
+                        Value::Int(expiry),
+                    ]))
+                })
+            }
+            fn req_packed_commands<'a>(
+                &'a mut self,
+                _: &'a Pipeline,
+                _: usize,
+                _: usize,
+            ) -> RedisFuture<'a, Vec<Value>> {
+                panic!("batch flush uses one script command")
+            }
+            fn get_db(&self) -> i64 {
+                0
+            }
+        }
+
+        #[tokio::test]
+        async fn uncertain_dispatch_is_never_replayed_and_new_writes_survive() {
+            for apply_first in [false, true] {
+                for concurrent in [false, true] {
+                    let counter = counter("lost_reply", 10);
+                    let connection = LostReplyConnection {
+                        calls: Arc::default(),
+                        remote: Arc::default(),
+                        dispatched: Arc::default(),
+                        release: Arc::default(),
+                        apply_first,
+                        counter: counter.clone(),
+                    };
+                    let storage = CachedRedisStorage::builder_with_provider(Arc::new(
+                        TestProvider(connection.clone()),
+                    ))
+                    .batch_size(1)
+                    .build()
+                    .unwrap();
+                    let health = storage.subscribe();
+                    storage.update_counter(&counter, 3).await.unwrap();
+                    connection.dispatched.notified().await;
+                    if concurrent {
+                        storage.update_counter(&counter, 2).await.unwrap();
+                    }
+                    connection.release.notify_one();
+                    assert!(matches!(
+                        health.current(),
+                        crate::storage::redis::CachedRedisHealth::Running
+                    ));
+                    storage.shutdown(Duration::from_secs(1)).await.unwrap();
+                    assert_eq!(
+                        storage
+                            .cached_counters
+                            .get(&counter)
+                            .unwrap()
+                            .hits(&counter),
+                        if concurrent { 5 } else { 3 }
+                    );
+                    assert_eq!(
+                        connection.calls.load(Ordering::SeqCst),
+                        if concurrent { 2 } else { 1 }
+                    );
+                    assert_eq!(
+                        connection.remote.load(Ordering::SeqCst),
+                        (if apply_first { 3 } else { 0 }) + if concurrent { 2 } else { 0 }
+                    );
                 }
-            })
-            .await
-            .expect("worker should retry and reconcile Redis usage");
-            assert!(!partitioned.load(std::sync::atomic::Ordering::Acquire));
-            assert_eq!(cache.get(&counter).unwrap().pending_writes(), Ok(0));
-            worker.abort();
-            assert!(worker.await.unwrap_err().is_cancelled());
+            }
         }
 
         #[derive(Clone)]
@@ -1990,6 +2188,17 @@ mod tests {
                     .await
                     .unwrap();
                 tokio::time::timeout(Duration::from_secs(1), async {
+                    while attempts.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                storage
+                    .update_counter(&counter("health_transient", 10), 2)
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(1), async {
                     while attempts.load(std::sync::atomic::Ordering::SeqCst) < 2 {
                         tokio::task::yield_now().await;
                     }
@@ -1997,8 +2206,8 @@ mod tests {
                 .await
                 .unwrap();
                 assert!(matches!(health.current(), CachedRedisHealth::Running));
-                assert!(storage.shutdown(Duration::ZERO).await.is_err());
-                assert!(matches!(health.current(), CachedRedisHealth::Failed(_)));
+                storage.shutdown(Duration::from_secs(1)).await.unwrap();
+                assert!(matches!(health.current(), CachedRedisHealth::Stopped));
             }
 
             fn flush_command(counter: &Counter, delta: u64) -> Cmd {
@@ -2456,26 +2665,17 @@ mod tests {
             }
 
             #[tokio::test]
-            async fn unavailable_redis_does_not_starve_the_shutdown_timeout() {
+            async fn shutdown_discards_uncertain_write_and_joins_without_replay() {
                 let counter = counter("shutdown_unavailable", 10);
                 let attempts = Arc::new(AtomicUsize::new(0));
                 let storage = storage(UnavailableConnection(Arc::clone(&attempts)), 1);
                 storage.update_counter(&counter, 3).await.unwrap();
-                let error = storage
-                    .shutdown(Duration::from_millis(5))
-                    .await
-                    .unwrap_err();
-                assert!(root_cause(&error).is::<tokio::time::error::Elapsed>());
-                assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) > 0);
+                storage.shutdown(Duration::from_secs(1)).await.unwrap();
+                assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
                 assert!(storage.worker.lock().await.is_none());
-                assert_eq!(
-                    storage
-                        .cached_counters
-                        .get(&counter)
-                        .unwrap()
-                        .pending_writes(),
-                    Ok(3)
-                );
+                let cached = storage.cached_counters.get(&counter).unwrap();
+                assert_eq!(cached.hits(&counter), 3);
+                assert_eq!(cached.pending_writes(), Ok(0));
             }
 
             #[tokio::test]
