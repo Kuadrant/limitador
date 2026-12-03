@@ -124,8 +124,10 @@ impl Storage {
     }
 
     pub fn delete_limits(&self, namespace: &Namespace) -> Result<(), StorageErr> {
-        if let Some(data) = self.limits.write().unwrap().remove(namespace) {
-            self.counters.delete_counters(&data)?;
+        let mut limits = self.limits.write().unwrap();
+        if let Some(namespace_limits) = limits.get(namespace) {
+            self.counters.delete_counters(namespace_limits)?;
+            limits.remove(namespace);
         }
         Ok(())
     }
@@ -182,8 +184,14 @@ impl Storage {
     }
 
     pub fn clear(&self) -> Result<(), StorageErr> {
-        self.limits.write().unwrap().clear();
-        self.counters.clear()
+        let snapshot = self.limits.read().unwrap().clone();
+        self.counters.clear()?;
+
+        let mut limits = self.limits.write().unwrap();
+        for (namespace, deleted) in snapshot {
+            remove_deleted_limits(&mut limits, &namespace, &deleted);
+        }
+        Ok(())
     }
 }
 
@@ -266,9 +274,10 @@ impl AsyncStorage {
     }
 
     pub async fn delete_limits(&self, namespace: &Namespace) -> Result<(), StorageErr> {
-        let option = { self.limits.write().unwrap().remove(namespace) };
-        if let Some(data) = option {
-            self.counters.delete_counters(&data).await?;
+        let limits = self.get_limits(namespace);
+        if !limits.is_empty() {
+            self.counters.delete_counters(&limits).await?;
+            remove_deleted_limits(&mut self.limits.write().unwrap(), namespace, &limits);
         }
         Ok(())
     }
@@ -333,8 +342,31 @@ impl AsyncStorage {
     }
 
     pub async fn clear(&self) -> Result<(), StorageErr> {
-        self.limits.write().unwrap().clear();
-        self.counters.clear().await
+        let snapshot = self.limits.read().unwrap().clone();
+        self.counters.clear().await?;
+
+        let mut limits = self.limits.write().unwrap();
+        for (namespace, deleted) in snapshot {
+            remove_deleted_limits(&mut limits, &namespace, &deleted);
+        }
+        Ok(())
+    }
+}
+
+fn remove_deleted_limits(
+    namespaces: &mut HashMap<Namespace, HashSet<Arc<Limit>>>,
+    namespace: &Namespace,
+    deleted: &HashSet<Arc<Limit>>,
+) {
+    if let Some(current) = namespaces.get_mut(namespace) {
+        current.retain(|limit| {
+            !deleted
+                .get(limit)
+                .is_some_and(|original| Arc::ptr_eq(original, limit))
+        });
+        if current.is_empty() {
+            namespaces.remove(namespace);
+        }
     }
 }
 
@@ -483,5 +515,228 @@ impl StorageErr {
 
     pub fn is_transient(&self) -> bool {
         self.transient
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::{mpsc, oneshot};
+
+    struct AdminBackend(mpsc::UnboundedSender<oneshot::Sender<bool>>);
+
+    impl AdminBackend {
+        fn request(&self) -> oneshot::Receiver<bool> {
+            let (reply, outcome) = oneshot::channel();
+            self.0.send(reply).unwrap();
+            outcome
+        }
+
+        fn result(succeeded: bool) -> Result<(), StorageErr> {
+            if succeeded {
+                Ok(())
+            } else {
+                Err(StorageErr::unsupported("backend deletion failed"))
+            }
+        }
+    }
+
+    async fn next_admin_request(
+        requests: &mut mpsc::UnboundedReceiver<oneshot::Sender<bool>>,
+    ) -> oneshot::Sender<bool> {
+        tokio::time::timeout(Duration::from_secs(1), requests.recv())
+            .await
+            .expect("storage must call the backend")
+            .unwrap()
+    }
+
+    #[async_trait]
+    impl AsyncCounterStorage for AdminBackend {
+        async fn is_within_limits(&self, _: &Counter, _: u64) -> Result<bool, StorageErr> {
+            unreachable!()
+        }
+
+        async fn update_counter(&self, _: &Counter, _: u64) -> Result<(), StorageErr> {
+            unreachable!()
+        }
+
+        async fn check<'a>(
+            &self,
+            _: &mut Vec<Counter>,
+            _: u64,
+        ) -> Result<Authorization, StorageErr> {
+            unreachable!()
+        }
+
+        async fn check_and_update<'a>(
+            &self,
+            _: &mut Vec<Counter>,
+            _: u64,
+        ) -> Result<Authorization, StorageErr> {
+            unreachable!()
+        }
+
+        async fn get_counters(
+            &self,
+            _: &HashSet<Arc<Limit>>,
+        ) -> Result<HashSet<Counter>, StorageErr> {
+            unreachable!()
+        }
+
+        async fn delete_counters(&self, _: &HashSet<Arc<Limit>>) -> Result<(), StorageErr> {
+            Self::result(self.request().await.unwrap())
+        }
+
+        async fn clear(&self) -> Result<(), StorageErr> {
+            Self::result(self.request().await.unwrap())
+        }
+    }
+
+    impl CounterStorage for AdminBackend {
+        fn is_within_limits(&self, _: &Counter, _: u64) -> Result<bool, StorageErr> {
+            unreachable!()
+        }
+
+        fn add_counter(&self, _: &Limit) -> Result<(), StorageErr> {
+            Ok(())
+        }
+
+        fn update_counter(&self, _: &Counter, _: u64) -> Result<(), StorageErr> {
+            unreachable!()
+        }
+
+        fn check(&self, _: &mut Vec<Counter>, _: u64) -> Result<Authorization, StorageErr> {
+            unreachable!()
+        }
+
+        fn check_and_update(
+            &self,
+            _: &mut Vec<Counter>,
+            _: u64,
+        ) -> Result<Authorization, StorageErr> {
+            unreachable!()
+        }
+
+        fn get_counters(&self, _: &HashSet<Arc<Limit>>) -> Result<HashSet<Counter>, StorageErr> {
+            unreachable!()
+        }
+
+        fn delete_counters(&self, _: &HashSet<Arc<Limit>>) -> Result<(), StorageErr> {
+            CounterStorage::clear(self)
+        }
+
+        fn clear(&self) -> Result<(), StorageErr> {
+            Self::result(self.request().blocking_recv().unwrap())
+        }
+    }
+
+    async fn blocking_admin_request(
+        storage: &Arc<Storage>,
+        requests: &mut mpsc::UnboundedReceiver<oneshot::Sender<bool>>,
+        operation: impl FnOnce(&Storage) -> Result<(), StorageErr> + Send + 'static,
+        succeeded: bool,
+    ) -> Result<(), String> {
+        let storage = Arc::clone(storage);
+        let task = tokio::task::spawn_blocking(move || {
+            operation(&storage).map_err(|error| error.msg().to_owned())
+        });
+        next_admin_request(requests).await.send(succeeded).unwrap();
+        task.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_blocking_namespace_deletion_preserves_limits_for_retry() {
+        let (backend, mut requests) = mpsc::unbounded_channel();
+        let storage = Arc::new(Storage::with_counter_storage(Box::new(AdminBackend(
+            backend,
+        ))));
+        let namespace = Namespace::from("selected");
+        storage.add_limit(Limit::new(namespace.clone(), 10, 60, vec![], vec![]));
+        storage.add_limit(Limit::new("other", 10, 60, vec![], vec![]));
+        let delete = |storage: &Storage| storage.delete_limits(&Namespace::from("selected"));
+
+        let result = blocking_admin_request(&storage, &mut requests, delete, false).await;
+        assert_eq!(result.unwrap_err(), "backend deletion failed");
+        assert_eq!(storage.get_limits(&namespace).len(), 1);
+
+        blocking_admin_request(&storage, &mut requests, delete, true)
+            .await
+            .unwrap();
+        assert!(storage.get_limits(&namespace).is_empty());
+        assert_eq!(storage.get_limits(&Namespace::from("other")).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_blocking_clear_preserves_limits_for_retry() {
+        let (backend, mut requests) = mpsc::unbounded_channel();
+        let storage = Arc::new(Storage::with_counter_storage(Box::new(AdminBackend(
+            backend,
+        ))));
+        storage.add_limit(Limit::new("first", 10, 60, vec![], vec![]));
+        storage.add_limit(Limit::new("second", 10, 60, vec![], vec![]));
+
+        let result = blocking_admin_request(&storage, &mut requests, Storage::clear, false).await;
+        assert_eq!(result.unwrap_err(), "backend deletion failed");
+        assert_eq!(storage.get_namespaces().len(), 2);
+
+        blocking_admin_request(&storage, &mut requests, Storage::clear, true)
+            .await
+            .unwrap();
+        assert!(storage.get_namespaces().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_namespace_deletion_preserves_limits_for_retry() {
+        let (backend, mut requests) = mpsc::unbounded_channel();
+        let storage = AsyncStorage::with_counter_storage(Box::new(AdminBackend(backend)));
+        let namespace = Namespace::from("selected");
+        storage.add_limit(Limit::new(namespace.clone(), 10, 60, vec![], vec![]));
+        storage.add_limit(Limit::new("other", 10, 60, vec![], vec![]));
+
+        let (result, ()) = tokio::join!(storage.delete_limits(&namespace), async {
+            next_admin_request(&mut requests).await.send(false).unwrap();
+        });
+        assert_eq!(result.unwrap_err().msg(), "backend deletion failed");
+        assert_eq!(storage.get_limits(&namespace).len(), 1);
+
+        let (result, ()) = tokio::join!(storage.delete_limits(&namespace), async {
+            let reply = next_admin_request(&mut requests).await;
+            storage.add_limit(Limit::new(namespace.clone(), 20, 120, vec![], vec![]));
+            reply.send(true).unwrap();
+        });
+        result.unwrap();
+        let remaining = storage.get_limits(&namespace);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining.iter().next().unwrap().max_value(), 20);
+        assert_eq!(storage.get_limits(&Namespace::from("other")).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_clear_preserves_limits_for_retry() {
+        let (backend, mut requests) = mpsc::unbounded_channel();
+        let storage = AsyncStorage::with_counter_storage(Box::new(AdminBackend(backend)));
+        let original = Limit::new("updated", 10, 60, vec![], vec![]);
+        let replacement = Limit::new("updated", 20, 60, vec![], vec![]);
+        storage.add_limit(original);
+        storage.add_limit(Limit::new("removed", 10, 60, vec![], vec![]));
+
+        let (result, ()) = tokio::join!(storage.clear(), async {
+            next_admin_request(&mut requests).await.send(false).unwrap();
+        });
+        assert_eq!(result.unwrap_err().msg(), "backend deletion failed");
+        assert_eq!(storage.get_namespaces().len(), 2);
+
+        let (result, ()) = tokio::join!(storage.clear(), async {
+            let reply = next_admin_request(&mut requests).await;
+            assert!(storage.update_limit(&replacement));
+            reply.send(true).unwrap();
+        });
+        result.unwrap();
+        assert_eq!(
+            storage.get_namespaces(),
+            HashSet::from([Namespace::from("updated")])
+        );
+        let remaining = storage.get_limits(&Namespace::from("updated"));
+        assert_eq!(remaining.iter().next().unwrap().max_value(), 20);
     }
 }
