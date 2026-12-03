@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::select;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 use tracing::info;
 
 #[derive(Debug)]
@@ -146,8 +146,10 @@ impl CachedCounterValue {
 pub struct Batcher {
     updates: DashMap<Counter, Arc<CachedCounterValue>>,
     notifier: Notify,
+    counter_inserted: Notify,
     interval: Duration,
     priority_flush: AtomicBool,
+    drain: DrainState,
     limiter: Semaphore,
 }
 
@@ -162,8 +164,10 @@ impl Batcher {
         Self {
             updates: Default::default(),
             notifier: Default::default(),
+            counter_inserted: Notify::new(),
             interval: period,
             priority_flush: AtomicBool::new(false),
+            drain: DrainState::default(),
             limiter: Semaphore::new(max_cached_counters),
         }
     }
@@ -174,24 +178,40 @@ impl Batcher {
         value: Arc<CachedCounterValue>,
     ) -> Result<(), AddError> {
         let priority = value.requires_fast_flush(&self.interval);
-        match self.updates.entry(counter.clone()) {
-            Entry::Occupied(needs_merge) => {
-                let arc = needs_merge.get();
-                if !Arc::ptr_eq(arc, &value) {
-                    let pending = value
-                        .pending_writes()
-                        .map_err(|()| AddError::CounterChanged)?;
-                    arc.delta(&counter, pending);
+        let capacity = self.limiter.acquire();
+        tokio::pin!(capacity);
+        let mut permit: Option<SemaphorePermit<'_>> = None;
+        loop {
+            // Register before checking the map so a concurrent insertion cannot be missed.
+            let inserted = self.counter_inserted.notified();
+            tokio::pin!(inserted);
+            inserted.as_mut().enable();
+            match self.updates.entry(counter.clone()) {
+                Entry::Occupied(needs_merge) => {
+                    let arc = needs_merge.get();
+                    if !Arc::ptr_eq(arc, &value) {
+                        let pending = value
+                            .pending_writes()
+                            .map_err(|()| AddError::CounterChanged)?;
+                        arc.delta(&counter, pending);
+                    }
+                    break;
+                }
+                Entry::Vacant(miss) => {
+                    if let Some(permit) = permit.take() {
+                        gauge!("batcher_size").increment(1);
+                        miss.insert_entry(value);
+                        permit.forget();
+                        self.counter_inserted.notify_waiters();
+                        break;
+                    }
                 }
             }
-            Entry::Vacant(miss) => {
-                self.limiter
-                    .acquire()
-                    .await
-                    .map_err(|_| AddError::Closed)?
-                    .forget();
-                gauge!("batcher_size").increment(1);
-                miss.insert_entry(value);
+            // Keep the capacity future queued when an insertion wakes us.
+            select! {
+                biased;
+                permit_result = &mut capacity => permit = Some(permit_result.map_err(|_| AddError::Closed)?),
+                _ = inserted => {}
             }
         }
         if priority {
@@ -258,12 +278,32 @@ impl Batcher {
         }
     }
 
-    pub(super) fn flush_interval(&self) -> Duration {
+    pub fn flush_interval(&self) -> Duration {
         self.interval
     }
 
+    pub fn start_draining(&self) {
+        self.drain.start();
+        self.notifier.notify_one();
+    }
+
+    pub(super) async fn wait_before_retry(&self, delay: Duration) {
+        self.drain.wait_before_retry(delay).await;
+    }
+
+    pub fn finish_draining(&self) {
+        self.drain.finish();
+        self.notifier.notify_one();
+    }
+
+    pub fn is_drained(&self) -> bool {
+        self.drain.is_finished() && self.updates.is_empty()
+    }
+
     fn batch_ready(&self, size: usize) -> bool {
-        self.updates.len() >= size
+        self.drain.is_finished()
+            || (self.drain.is_started() && !self.updates.is_empty())
+            || self.updates.len() >= size
             || self
                 .priority_flush
                 .compare_exchange(true, false, Ordering::Release, Ordering::Acquire)
@@ -274,6 +314,40 @@ impl Batcher {
 impl Default for Batcher {
     fn default() -> Self {
         Self::new(Duration::from_millis(100), DEFAULT_MAX_CACHED_COUNTERS)
+    }
+}
+
+#[derive(Default)]
+struct DrainState {
+    started: AtomicBool,
+    finished: AtomicBool,
+    started_notification: Notify,
+}
+
+impl DrainState {
+    fn start(&self) {
+        if !self.started.swap(true, Ordering::Release) {
+            self.started_notification.notify_one();
+        }
+    }
+
+    fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
+
+    fn is_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    async fn wait_before_retry(&self, delay: Duration) {
+        select! {
+            _ = tokio::time::sleep(delay) => {},
+            _ = self.started_notification.notified() => {},
+        }
     }
 }
 
@@ -586,6 +660,156 @@ mod tests {
         use crate::storage::redis::counters_cache::tests::test_counter;
         use crate::storage::redis::counters_cache::{Batcher, CachedCounterValue};
         use crate::storage::redis::DEFAULT_MAX_CACHED_COUNTERS;
+
+        #[tokio::test]
+        async fn starting_drain_interrupts_retry_backoff_once() {
+            use std::future::{poll_fn, Future};
+            use std::task::Poll;
+
+            let delay = Duration::from_secs(60);
+            let batcher = Batcher::new(delay, 1);
+            let mut retry = std::pin::pin!(batcher.wait_before_retry(delay));
+            poll_fn(|cx| {
+                assert!(retry.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            batcher.start_draining();
+            tokio::time::timeout(Duration::from_secs(1), retry)
+                .await
+                .expect("starting shutdown must wake the retry");
+
+            let mut retry = std::pin::pin!(batcher.wait_before_retry(delay));
+            poll_fn(|cx| {
+                assert!(retry.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn waiting_for_capacity_does_not_lock_the_batch() {
+            use std::future::Future;
+            use std::task::Poll;
+
+            let batcher = Batcher::new(Duration::from_secs(60), 1);
+            let first = test_counter(10, None);
+            batcher
+                .add(
+                    first.clone(),
+                    Arc::new(CachedCounterValue::load_from_authority_asap(&first, 1)),
+                )
+                .await
+                .unwrap();
+            let second = test_counter(
+                10,
+                Some(std::collections::HashMap::from([(
+                    "app_id".to_string(),
+                    "2".to_string(),
+                )])),
+            );
+            let mut waiting = std::pin::pin!(batcher.add(
+                second.clone(),
+                Arc::new(CachedCounterValue::load_from_authority_asap(&second, 1))
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+
+            // Use a nonblocking lookup so the regression fails instead of deadlocking.
+            assert!(batcher.updates.try_get(&second).is_absent());
+            batcher
+                .consume(1, |items| {
+                    for value in items.values() {
+                        assert_eq!(value.pending_writes(), Ok(1));
+                    }
+                    async { Ok::<(), ()>(()) }
+                })
+                .await
+                .unwrap();
+            waiting.await.unwrap();
+            assert!(batcher.updates.contains_key(&second));
+        }
+
+        #[tokio::test]
+        async fn inserting_a_counter_wakes_other_producers_even_when_the_batch_is_full() {
+            use std::future::Future;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::task::{Context, Poll, Wake, Waker};
+
+            struct Woken(AtomicBool);
+
+            impl Wake for Woken {
+                fn wake(self: Arc<Self>) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+
+            let batcher = Batcher::new(Duration::from_secs(60), 1);
+            let held = batcher.limiter.acquire().await.unwrap();
+            let counter = test_counter(10, None);
+            let mut first = std::pin::pin!(batcher.add(
+                counter.clone(),
+                Arc::new(CachedCounterValue::load_from_authority_asap(&counter, 2))
+            ));
+            let mut second = std::pin::pin!(batcher.add(
+                counter.clone(),
+                Arc::new(CachedCounterValue::load_from_authority_asap(&counter, 3))
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(first.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let second_woken = Arc::new(Woken(AtomicBool::new(false)));
+            let waker = Waker::from(second_woken.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+
+            drop(held);
+            first.await.unwrap();
+
+            assert_eq!(batcher.limiter.available_permits(), 0);
+            assert!(second_woken.0.load(Ordering::Relaxed));
+            assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+            assert_eq!(batcher.updates.get(&counter).unwrap().hits(&counter), 5);
+        }
+
+        #[tokio::test]
+        async fn concurrent_insert_returns_unused_capacity() {
+            use std::future::Future;
+            use std::task::Poll;
+
+            let batcher = Batcher::new(Duration::from_secs(60), 2);
+            let capacity = batcher.limiter.acquire_many(2).await.unwrap();
+            let counter = test_counter(10, None);
+            let mut first = std::pin::pin!(batcher.add(
+                counter.clone(),
+                Arc::new(CachedCounterValue::load_from_authority_asap(&counter, 1))
+            ));
+            let mut second = std::pin::pin!(batcher.add(
+                counter.clone(),
+                Arc::new(CachedCounterValue::load_from_authority_asap(&counter, 1))
+            ));
+            for mut adding in [first.as_mut(), second.as_mut()] {
+                std::future::poll_fn(|cx| {
+                    assert!(adding.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(batcher.updates.try_get(&counter).is_absent());
+            }
+            drop(capacity);
+            first.await.unwrap();
+            second.await.unwrap();
+
+            assert_eq!(batcher.updates.len(), 1);
+            assert_eq!(batcher.updates.get(&counter).unwrap().hits(&counter), 2);
+            assert_eq!(batcher.limiter.available_permits(), 1);
+        }
 
         #[tokio::test]
         async fn consume_waits_when_empty() {

@@ -188,6 +188,11 @@ impl Storage {
 }
 
 impl AsyncStorage {
+    /// Wait for backend write-behind work to stop. See [`AsyncCounterStorage::shutdown`].
+    pub async fn shutdown(&self, timeout: Duration) -> Result<(), StorageErr> {
+        self.counters.shutdown(timeout).await
+    }
+
     pub fn with_counter_storage(counters: Box<dyn AsyncCounterStorage>) -> Self {
         Self {
             limits: RwLock::new(HashMap::new()),
@@ -400,6 +405,21 @@ pub trait CounterStorage: Sync + Send {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait AsyncCounterStorage: Sync + Send {
+    /// Drain and stop backend write-behind work without closing host-owned connections.
+    /// Backends without background writes do nothing by default.
+    ///
+    /// Cached Redis rejects new work, finishes admitted operations, and drains its sole
+    /// worker. The first caller's timeout bounds draining; abort-and-join cleanup may
+    /// exceed it. Errors may leave pending writes unflushed. Completed calls always join
+    /// the worker, and repeated/concurrent calls share the recorded result.
+    ///
+    /// Cancelling the driving await aborts the worker without guaranteeing a flush or
+    /// joined completion; a later call joins cleanup and reports cancellation. Cancelling
+    /// a concurrent waiter does not stop the driving call. Drop does not guarantee a flush.
+    async fn shutdown(&self, _timeout: Duration) -> Result<(), StorageErr> {
+        Ok(())
+    }
+
     async fn is_within_limits(&self, counter: &Counter, delta: u64) -> Result<bool, StorageErr>;
     async fn update_counter(&self, counter: &Counter, delta: u64) -> Result<(), StorageErr>;
 
