@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{error, info, info_span, warn, Instrument};
 
@@ -58,6 +58,37 @@ pub struct CachedRedisStorage {
     // A starting point, matching the accuracy trade-offs this backend already makes for
     // counters themselves; not meant for production multi-replica deployments yet.
     reservations: LocalReservationRegistry,
+}
+
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum CachedRedisHealth {
+    Running,
+    /// Admission is closed; accepted work is draining.
+    Draining,
+    /// Successfully drained and joined.
+    Stopped,
+    /// The worker or shutdown failed; pending writes may be lost.
+    Failed(Arc<StorageErr>),
+}
+
+/// Read-only lifecycle subscription; does not keep the worker alive.
+#[derive(Clone, Debug)]
+pub struct CachedRedisSubscription {
+    receiver: watch::Receiver<CachedRedisHealth>,
+}
+
+impl CachedRedisSubscription {
+    /// Read the latest snapshot without marking any notification as seen.
+    pub fn current(&self) -> CachedRedisHealth {
+        self.receiver.borrow().clone()
+    }
+
+    /// Wait for a change; `None` when closed. Cancel-safe; updates may coalesce.
+    pub async fn changed(&mut self) -> Option<CachedRedisHealth> {
+        self.receiver.changed().await.ok()?;
+        Some(self.receiver.borrow_and_update().clone())
+    }
 }
 
 #[async_trait]
@@ -227,6 +258,13 @@ impl AsyncCounterStorage for CachedRedisStorage {
 }
 
 impl CachedRedisStorage {
+    /// Subscribe before moving storage into a limiter; read `current()` for initial state.
+    pub fn subscribe(&self) -> CachedRedisSubscription {
+        CachedRedisSubscription {
+            receiver: self.state.health.subscribe(),
+        }
+    }
+
     async fn shutdown_worker(&self, timeout: Duration) -> Result<(), StorageErr> {
         let mut worker = self.worker.lock().await;
         if let Some(outcome) = self.state.shutdown_outcome() {
@@ -268,7 +306,15 @@ impl CachedRedisStorage {
             let _ = join_worker(&mut worker).await;
         }
         let outcome = self.state.check();
-        let _ = self.state.shutdown_result.set(outcome.map_err(Arc::new));
+        {
+            let admission = self
+                .state
+                .admission
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let _ = self.state.shutdown_result.set(outcome.map_err(Arc::new));
+            self.state.publish_health(&admission);
+        }
         attempt.armed = false;
         self.state.shutdown_outcome().unwrap_or_else(|| {
             Err(StorageErr::internal(
@@ -672,12 +718,24 @@ fn retry_delays(flushing_period: Duration) -> impl FnMut() -> Duration {
     move || delays.next().unwrap_or(max_delay)
 }
 
-#[derive(Default)]
 struct StorageState {
+    health: watch::Sender<CachedRedisHealth>,
     failure: OnceLock<Arc<StorageErr>>,
     admission: Mutex<Admission>,
     operations_finished: Notify,
     shutdown_result: OnceLock<Result<(), Arc<StorageErr>>>,
+}
+
+impl Default for StorageState {
+    fn default() -> Self {
+        Self {
+            health: watch::channel(CachedRedisHealth::Running).0,
+            failure: OnceLock::new(),
+            admission: Mutex::default(),
+            operations_finished: Notify::new(),
+            shutdown_result: OnceLock::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -703,6 +761,27 @@ impl Drop for Operation<'_> {
 }
 
 impl StorageState {
+    fn publish_health(&self, admission: &Admission) {
+        self.health.send_if_modified(|health| {
+            if matches!(
+                health,
+                CachedRedisHealth::Failed(_) | CachedRedisHealth::Stopped
+            ) {
+                return false;
+            }
+            if let Some(error) = self.failure.get() {
+                *health = CachedRedisHealth::Failed(Arc::clone(error));
+            } else if matches!(self.shutdown_result.get(), Some(Ok(()))) {
+                *health = CachedRedisHealth::Stopped;
+            } else if admission.closed && matches!(health, CachedRedisHealth::Running) {
+                *health = CachedRedisHealth::Draining;
+            } else {
+                return false;
+            }
+            true
+        });
+    }
+
     fn enter(&self) -> Result<Operation<'_>, StorageErr> {
         let mut admission = self
             .admission
@@ -719,10 +798,12 @@ impl StorageState {
     }
 
     fn close_admission(&self) {
-        self.admission
+        let mut admission = self
+            .admission
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .closed = true;
+            .unwrap_or_else(|error| error.into_inner());
+        admission.closed = true;
+        self.publish_health(&admission);
     }
 
     async fn wait_for_operations(&self) -> Result<(), StorageErr> {
@@ -763,6 +844,7 @@ impl StorageState {
                 .unwrap_or_else(|error| error.into_inner());
             let _ = self.failure.set(Arc::new(cause));
             admission.closed = true;
+            self.publish_health(&admission);
         }
         counters.close();
         self.operations_finished.notify_waiters();
@@ -1775,6 +1857,7 @@ mod tests {
         }
         mod shutdown {
             use super::*;
+            use crate::storage::redis::CachedRedisHealth;
             use std::sync::atomic::AtomicUsize;
             use tokio::sync::{Notify, Semaphore};
 
@@ -1804,6 +1887,119 @@ mod tests {
                     worker: tokio::sync::Mutex::new(Some(worker)),
                     reservations: LocalReservationRegistry::new(1),
                 }
+            }
+
+            #[tokio::test]
+            async fn health_observes_idle_worker_loss_and_late_subscription() {
+                let storage = storage(MockRedisConnection::new(vec![]), 1);
+                let mut health = storage.subscribe();
+                assert!(matches!(health.current(), CachedRedisHealth::Running));
+                storage.worker.lock().await.as_ref().unwrap().abort();
+                assert!(matches!(
+                    tokio::time::timeout(Duration::from_secs(1), health.changed())
+                        .await
+                        .unwrap(),
+                    Some(CachedRedisHealth::Failed(_))
+                ));
+                assert!(matches!(
+                    storage.subscribe().current(),
+                    CachedRedisHealth::Failed(_)
+                ));
+                assert!(storage.shutdown(Duration::from_secs(1)).await.is_err());
+                drop(storage);
+                assert!(health.changed().await.is_none());
+            }
+
+            #[tokio::test]
+            async fn health_preserves_first_failure_across_shutdown_and_later_errors() {
+                let storage = storage(MockRedisConnection::new(vec![]), 1);
+                let health = storage.subscribe();
+                storage.state.stop(
+                    StorageErr::with_source(
+                        "pool closed",
+                        io::Error::new(io::ErrorKind::BrokenPipe, "original cause"),
+                        false,
+                    ),
+                    &storage.cached_counters,
+                );
+                let CachedRedisHealth::Failed(first) = health.current() else {
+                    panic!("expected failure")
+                };
+                assert_eq!(
+                    first
+                        .source()
+                        .unwrap()
+                        .downcast_ref::<io::Error>()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+                storage.state.close_admission();
+                storage.state.stop(
+                    StorageErr::internal("later failure"),
+                    &storage.cached_counters,
+                );
+                assert!(storage.shutdown(Duration::from_secs(1)).await.is_err());
+                let CachedRedisHealth::Failed(last) = health.current() else {
+                    panic!("failure overwritten")
+                };
+                assert!(Arc::ptr_eq(&first, &last));
+            }
+
+            #[tokio::test]
+            async fn health_shutdown_and_cancelled_notification_preserve_transitions() {
+                let storage = storage(MockRedisConnection::new(vec![]), 1);
+                let mut health = storage.subscribe();
+                {
+                    let mut change = std::pin::pin!(health.changed());
+                    assert_pending(change.as_mut()).await;
+                }
+                // Hold admission open long enough to observe draining deterministically.
+                let operation = storage.state.enter().unwrap();
+                let mut shutdown = std::pin::pin!(storage.shutdown(Duration::from_secs(1)));
+                assert_pending(shutdown.as_mut()).await;
+                assert!(matches!(
+                    health.changed().await,
+                    Some(CachedRedisHealth::Draining)
+                ));
+                drop(operation);
+                shutdown.await.unwrap();
+                assert!(matches!(
+                    health.changed().await,
+                    Some(CachedRedisHealth::Stopped)
+                ));
+                storage.shutdown(Duration::ZERO).await.unwrap();
+                assert!(matches!(
+                    storage.subscribe().current(),
+                    CachedRedisHealth::Stopped
+                ));
+            }
+
+            #[tokio::test]
+            async fn health_transient_write_failure_remains_running() {
+                let attempts = Arc::new(AtomicUsize::new(0));
+                let storage = CachedRedisStorage::builder_with_provider(Arc::new(TestProvider(
+                    UnavailableConnection(Arc::clone(&attempts)),
+                )))
+                .batch_size(1)
+                .flushing_period(Duration::from_millis(1))
+                .build()
+                .unwrap();
+                let health = storage.subscribe();
+                storage
+                    .update_counter(&counter("health_transient", 10), 3)
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while attempts.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(matches!(health.current(), CachedRedisHealth::Running));
+                assert!(storage.shutdown(Duration::ZERO).await.is_err());
+                assert!(matches!(health.current(), CachedRedisHealth::Failed(_)));
             }
 
             fn flush_command(counter: &Counter, delta: u64) -> Cmd {
