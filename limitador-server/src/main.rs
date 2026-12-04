@@ -45,6 +45,7 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::{trace, Resource};
 use paperclip::actix::Apiv2Schema;
 use prometheus_metrics::PrometheusMetrics;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -133,13 +134,23 @@ impl Limiter {
     }
 
     async fn storage_using_async_redis(redis_url: &str) -> AsyncRedisStorage {
-        AsyncRedisStorage::new(redis_url)
-            .await
-            .unwrap_or_else(|err| {
-                let redacted_redis_url = redacted_url(String::from(redis_url));
-                eprintln!("Failed to connect to Redis at {redacted_redis_url}: {err}");
-                process::exit(1)
-            })
+        let storage = async {
+            let client = redis::Client::open(redis_url)?;
+            let config = ConnectionManagerConfig::default()
+                .set_connection_timeout(None)
+                .set_response_timeout(None);
+            let connection = ConnectionManager::new_with_config(client, config).await?;
+            let storage = AsyncRedisStorage::from_provider(Arc::new(connection));
+            storage.preload_scripts().await?;
+            Ok::<_, storage::StorageErr>(storage)
+        }
+        .await;
+
+        storage.unwrap_or_else(|err| {
+            let redacted_redis_url = redacted_url(String::from(redis_url));
+            eprintln!("Failed to connect to Redis at {redacted_redis_url}: {err}");
+            process::exit(1)
+        })
     }
 
     async fn storage_using_redis_and_local_cache(

@@ -556,6 +556,7 @@ mod tests {
     use crate::storage::redis::counters_cache::{
         CachedCounterValue, CountersCache, CountersCacheBuilder,
     };
+    use crate::storage::redis::redis_async::test_provider;
     use crate::storage::redis::redis_cached::{flush_batcher_and_update_counters, update_counters};
     use crate::storage::redis::{AsyncRedisStorage, CachedRedisStorage, CachedRedisStorageBuilder};
     use crate::storage::{AsyncCounterStorage, Authorization};
@@ -829,9 +830,8 @@ mod tests {
     #[serial]
     async fn check_reads_authoritative_value_on_cache_miss() {
         // Another instance exhausts the counter directly in Redis.
-        let authority = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let authority =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         let seed = counter("cached_check_cold_miss_test", 10);
         authority.update_counter(&seed, 10).await.unwrap();
 
@@ -863,9 +863,8 @@ mod tests {
     #[serial]
     async fn check_and_update_assumes_fresh_on_cache_miss() {
         // Another instance exhausts the counter directly in Redis.
-        let authority = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let authority =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         let seed = counter("cached_check_and_update_cold_miss_test", 10);
         authority.update_counter(&seed, 10).await.unwrap();
 
