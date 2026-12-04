@@ -151,6 +151,12 @@ pub struct Batcher {
     limiter: Semaphore,
 }
 
+#[derive(Debug)]
+pub enum AddError {
+    Closed,
+    CounterChanged,
+}
+
 impl Batcher {
     fn new(period: Duration, max_cached_counters: usize) -> Self {
         Self {
@@ -162,25 +168,37 @@ impl Batcher {
         }
     }
 
-    pub async fn add(&self, counter: Counter, value: Arc<CachedCounterValue>) {
+    pub async fn add(
+        &self,
+        counter: Counter,
+        value: Arc<CachedCounterValue>,
+    ) -> Result<(), AddError> {
         let priority = value.requires_fast_flush(&self.interval);
         match self.updates.entry(counter.clone()) {
             Entry::Occupied(needs_merge) => {
                 let arc = needs_merge.get();
                 if !Arc::ptr_eq(arc, &value) {
-                    arc.delta(&counter, value.pending_writes().unwrap());
+                    let pending = value
+                        .pending_writes()
+                        .map_err(|()| AddError::CounterChanged)?;
+                    arc.delta(&counter, pending);
                 }
             }
             Entry::Vacant(miss) => {
-                self.limiter.acquire().await.unwrap().forget();
+                self.limiter
+                    .acquire()
+                    .await
+                    .map_err(|_| AddError::Closed)?
+                    .forget();
                 gauge!("batcher_size").increment(1);
                 miss.insert_entry(value);
             }
-        };
+        }
         if priority {
             self.priority_flush.store(true, Ordering::Release);
         }
         self.notifier.notify_one();
+        Ok(())
     }
 
     pub async fn consume<F, Fut, T, E>(&self, max: usize, consumer: F) -> Result<T, E>
@@ -261,6 +279,10 @@ pub struct CountersCache {
 }
 
 impl CountersCache {
+    pub fn close(&self) {
+        self.batcher.limiter.close();
+    }
+
     pub fn get(&self, counter: &Counter) -> Option<Arc<CachedCounterValue>> {
         let option = self.cache.get(counter);
         if option.is_none() {
@@ -333,7 +355,7 @@ impl CountersCache {
         ))
     }
 
-    pub async fn increase_by(&self, counter: &Counter, delta: u64) {
+    pub async fn increase_by(&self, counter: &Counter, delta: u64) -> Result<(), AddError> {
         let val = self.cache.get_with_by_ref(counter, || {
             gauge!("cache_size").increment(1);
             if let Some(entry) = self.batcher.updates.get(counter) {
@@ -343,7 +365,7 @@ impl CountersCache {
             }
         });
         val.delta(counter, delta);
-        self.batcher.add(counter.clone(), val.clone()).await;
+        self.batcher.add(counter.clone(), val.clone()).await
     }
 }
 
@@ -587,7 +609,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let counter = test_counter(6, None);
                     let arc = Arc::new(CachedCounterValue::from_authority(&counter, 0));
-                    batcher.add(counter, arc).await;
+                    batcher.add(counter, arc).await.unwrap();
                 });
             }
             batcher
@@ -614,7 +636,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let counter = test_counter(6, None);
                     let arc = Arc::new(CachedCounterValue::from_authority(&counter, 0));
-                    batcher.add(counter, arc).await;
+                    batcher.add(counter, arc).await.unwrap();
                 });
             }
             batcher
@@ -637,7 +659,7 @@ mod tests {
             {
                 let counter = test_counter(6, None);
                 let arc = Arc::new(CachedCounterValue::from_authority(&counter, 0));
-                batcher.add(counter, arc).await;
+                batcher.add(counter, arc).await.unwrap();
             }
             batcher
                 .consume(1, |items| {
@@ -663,7 +685,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let counter = test_counter(6, None);
                     let arc = Arc::new(CachedCounterValue::load_from_authority_asap(&counter, 0));
-                    batcher.add(counter, arc).await;
+                    batcher.add(counter, arc).await.unwrap();
                 });
             }
             batcher
@@ -736,7 +758,7 @@ mod tests {
             0,
             SystemTime::now().add(Duration::from_secs(1)),
         );
-        cache.increase_by(&counter, increase_by).await;
+        cache.increase_by(&counter, increase_by).await.unwrap();
 
         assert_eq!(
             cache.get(&counter).map(|e| e.hits(&counter)).unwrap(),
