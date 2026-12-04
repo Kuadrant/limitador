@@ -452,7 +452,7 @@ pub trait AsyncCounterStorage: Sync + Send {
 #[derive(Debug)]
 pub struct StorageErr {
     msg: String,
-    source: Option<Box<dyn Error + 'static>>,
+    source: Option<Box<dyn Error + Send + Sync + 'static>>,
     transient: bool,
 }
 
@@ -464,11 +464,26 @@ impl Display for StorageErr {
 
 impl Error for StorageErr {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.source.as_ref().map(|source| source.as_ref())
+        self.source
+            .as_ref()
+            .map(|source| source.as_ref() as &(dyn Error + 'static))
     }
 }
 
 impl StorageErr {
+    /// Construct a storage error with a message, source, and transient classification.
+    pub fn with_source(
+        message: impl Into<String>,
+        source: impl Error + Send + Sync + 'static,
+        transient: bool,
+    ) -> Self {
+        Self {
+            msg: message.into(),
+            source: Some(Box::new(source)),
+            transient,
+        }
+    }
+
     pub(crate) fn unsupported(msg: impl Into<String>) -> Self {
         Self {
             msg: msg.into(),

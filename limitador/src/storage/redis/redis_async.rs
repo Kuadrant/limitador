@@ -1,19 +1,17 @@
 extern crate redis;
 
-use self::redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use self::redis::ConnectionInfo;
 use crate::counter::Counter;
 use crate::limit::Limit;
 use crate::reservation::ReservationId;
 use crate::storage::keys::*;
-use crate::storage::redis::is_limited;
 use crate::storage::redis::scripts::{SCRIPT_RESERVE, SCRIPT_UPDATE_COUNTER, VALUES_AND_TTLS};
+use crate::storage::redis::{is_limited, AsyncRedisConnectionProvider};
 use crate::storage::{AsyncCounterStorage, Authorization, StorageErr};
 use async_trait::async_trait;
-use redis::{AsyncCommands, ErrorKind, RedisError, ServerErrorKind};
+use redis::aio::{ConnectionLike, ConnectionManager};
+use redis::{ErrorKind, RedisError, ServerErrorKind};
 use std::collections::HashSet;
 use std::ops::Deref;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info_span, Instrument};
@@ -29,17 +27,18 @@ use tracing::{info_span, Instrument};
 
 #[derive(Clone)]
 pub struct AsyncRedisStorage {
-    conn_manager: ConnectionManager,
+    provider: Arc<dyn AsyncRedisConnectionProvider>,
 }
 
 #[async_trait]
 impl AsyncCounterStorage for AsyncRedisStorage {
     #[tracing::instrument(skip_all)]
     async fn is_within_limits(&self, counter: &Counter, delta: u64) -> Result<bool, StorageErr> {
-        let mut con = self.conn_manager.clone();
+        let mut con = self.provider.acquire().await?;
 
-        match con
-            .get::<Vec<u8>, Option<i64>>(key_for_counter(counter))
+        match redis::cmd("GET")
+            .arg(key_for_counter(counter))
+            .query_async::<Option<i64>>(&mut con)
             .instrument(info_span!("datastore"))
             .await?
         {
@@ -52,7 +51,7 @@ impl AsyncCounterStorage for AsyncRedisStorage {
 
     #[tracing::instrument(skip_all)]
     async fn update_counter(&self, counter: &Counter, delta: u64) -> Result<(), StorageErr> {
-        let mut con = self.conn_manager.clone();
+        let mut con = self.provider.acquire().await?;
 
         redis::Script::new(SCRIPT_UPDATE_COUNTER)
             .key(key_for_counter(counter))
@@ -72,8 +71,8 @@ impl AsyncCounterStorage for AsyncRedisStorage {
         counters: &mut Vec<Counter>,
         delta: u64,
     ) -> Result<Authorization, StorageErr> {
-        Ok(self
-            .evaluate(counters, delta)
+        let mut con = self.provider.acquire().await?;
+        Ok(Self::evaluate(&mut con, counters, delta)
             .await?
             .unwrap_or(Authorization::Ok))
     }
@@ -84,10 +83,10 @@ impl AsyncCounterStorage for AsyncRedisStorage {
         counters: &mut Vec<Counter>,
         delta: u64,
     ) -> Result<Authorization, StorageErr> {
-        let mut con = self.conn_manager.clone();
+        let mut con = self.provider.acquire().await?;
         let counter_keys: Vec<Vec<u8>> = counters.iter().map(key_for_counter).collect();
 
-        if let Some(res) = self.evaluate(counters, delta).await? {
+        if let Some(res) = Self::evaluate(&mut con, counters, delta).await? {
             return Ok(res);
         }
 
@@ -131,12 +130,13 @@ impl AsyncCounterStorage for AsyncRedisStorage {
         limits: &HashSet<Arc<Limit>>,
     ) -> Result<HashSet<Counter>, StorageErr> {
         let mut res = HashSet::new();
-
-        let mut con = self.conn_manager.clone();
+        let mut con = self.provider.acquire().await?;
 
         for limit in limits {
             let counter_keys = {
-                con.smembers::<Vec<u8>, HashSet<Vec<u8>>>(key_for_counters_of_limit(limit))
+                redis::cmd("SMEMBERS")
+                    .arg(key_for_counters_of_limit(limit))
+                    .query_async::<HashSet<Vec<u8>>>(&mut con)
                     .instrument(info_span!("datastore"))
                     .await?
             };
@@ -153,7 +153,9 @@ impl AsyncCounterStorage for AsyncRedisStorage {
                 // This does not cause any bugs, but consumes memory
                 // unnecessarily.
                 let option = {
-                    con.get::<Vec<u8>, Option<i64>>(counter_key.clone())
+                    redis::cmd("GET")
+                        .arg(&counter_key)
+                        .query_async::<Option<i64>>(&mut con)
                         .instrument(info_span!("datastore"))
                         .await?
                 };
@@ -164,7 +166,9 @@ impl AsyncCounterStorage for AsyncRedisStorage {
                             .saturating_sub(u64::try_from(val).unwrap_or(0)),
                     );
                     let ttl: i64 = {
-                        con.ttl(&counter_key)
+                        redis::cmd("TTL")
+                            .arg(&counter_key)
+                            .query_async(&mut con)
                             .instrument(info_span!("datastore"))
                             .await?
                     };
@@ -190,7 +194,7 @@ impl AsyncCounterStorage for AsyncRedisStorage {
 
     #[tracing::instrument(skip_all)]
     async fn clear(&self) -> Result<(), StorageErr> {
-        let mut con = self.conn_manager.clone();
+        let mut con = self.provider.acquire().await?;
         redis::cmd("FLUSHDB")
             .query_async::<()>(&mut con)
             .instrument(info_span!("datastore"))
@@ -209,7 +213,7 @@ impl AsyncCounterStorage for AsyncRedisStorage {
     ) -> Result<Authorization, StorageErr> {
         debug_assert!(hold_amount <= check_amount);
 
-        let mut con = self.conn_manager.clone();
+        let mut con = self.provider.acquire().await?;
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -280,7 +284,7 @@ impl AsyncCounterStorage for AsyncRedisStorage {
             return Ok(false);
         }
 
-        let mut con = self.conn_manager.clone();
+        let mut con = self.provider.acquire().await?;
 
         let mut pipeline = redis::pipe();
         for counter in counters {
@@ -302,11 +306,10 @@ impl AsyncRedisStorage {
     /// read-only `GET`+`PTTL` per key), annotating each with its `remaining`/`expires_in`, and
     /// returns the first counter found over its limit, if any. Never mutates any stored value.
     async fn evaluate(
-        &self,
+        con: &mut impl ConnectionLike,
         counters: &mut [Counter],
         delta: u64,
     ) -> Result<Option<Authorization>, StorageErr> {
-        let mut con = self.conn_manager.clone();
         let counter_keys: Vec<Vec<u8>> = counters.iter().map(key_for_counter).collect();
 
         let script = redis::Script::new(VALUES_AND_TTLS);
@@ -316,62 +319,73 @@ impl AsyncRedisStorage {
         }
 
         let script_res: Vec<Option<i64>> = script_invocation
-            .invoke_async(&mut con)
+            .invoke_async(con)
             .instrument(info_span!("datastore"))
             .await?;
 
         Ok(is_limited(counters, delta, script_res))
     }
 
-    pub async fn new(redis_url: &str) -> Result<Self, RedisError> {
-        let info = ConnectionInfo::from_str(redis_url)?;
-        Self::new_with_conn_manager(
-            ConnectionManager::new_with_config(
-                redis::Client::open(info)
-                    .expect("This couldn't fail in the past, yet now it did somehow!"),
-                ConnectionManagerConfig::default()
-                    .set_connection_timeout(None)
-                    .set_response_timeout(None),
-            )
-            .await?,
-        )
-        .await
+    /// Use host-managed connections without connecting or preloading scripts.
+    pub fn from_provider(provider: Arc<dyn AsyncRedisConnectionProvider>) -> Self {
+        Self { provider }
     }
 
-    pub async fn new_with_conn_manager(
-        conn_manager: ConnectionManager,
+    pub(super) async fn new_with_conn_manager(
+        mut conn_manager: ConnectionManager,
     ) -> Result<Self, RedisError> {
-        let store = Self { conn_manager };
-        store.load_script(SCRIPT_UPDATE_COUNTER).await?;
-        store.load_script(VALUES_AND_TTLS).await?;
-        store.load_script(SCRIPT_RESERVE).await?;
-        Ok(store)
+        Self::load_scripts(&mut conn_manager).await?;
+        Ok(Self::from_provider(Arc::new(conn_manager)))
+    }
+
+    /// Verify script loading access and preload the scripts used by async storage.
+    pub async fn preload_scripts(&self) -> Result<(), StorageErr> {
+        let mut connection = self.provider.acquire().await?;
+        Self::load_scripts(&mut connection).await?;
+        Ok(())
+    }
+
+    async fn load_scripts(connection: &mut impl ConnectionLike) -> Result<(), RedisError> {
+        for script in [SCRIPT_UPDATE_COUNTER, VALUES_AND_TTLS, SCRIPT_RESERVE] {
+            Self::load_script(connection, script).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn load_script(
+        connection: &mut impl ConnectionLike,
+        script: &str,
+    ) -> Result<(), RedisError> {
+        redis::Script::new(script)
+            .prepare_invoke()
+            .load_async(connection)
+            .await?;
+        Ok(())
     }
 
     async fn delete_counters_associated_with_limit(&self, limit: &Limit) -> Result<(), StorageErr> {
-        let mut con = self.conn_manager.clone();
-
+        let mut con = self.provider.acquire().await?;
         let counter_keys = {
-            con.smembers::<Vec<u8>, HashSet<Vec<u8>>>(key_for_counters_of_limit(limit))
+            redis::cmd("SMEMBERS")
+                .arg(key_for_counters_of_limit(limit))
+                .query_async::<HashSet<Vec<u8>>>(&mut con)
                 .instrument(info_span!("datastore"))
                 .await?
         };
 
         for counter_key in counter_keys {
-            con.del::<_, ()>(counter_key)
+            redis::cmd("DEL")
+                .arg(counter_key)
+                .query_async::<()>(&mut con)
                 .instrument(info_span!("datastore"))
                 .await?;
         }
 
-        con.del::<_, ()>(key_for_counters_of_limit(limit)).await?;
+        redis::cmd("DEL")
+            .arg(key_for_counters_of_limit(limit))
+            .query_async::<()>(&mut con)
+            .await?;
 
-        Ok(())
-    }
-
-    pub(super) async fn load_script(&self, script: &str) -> Result<(), RedisError> {
-        let mut con = self.conn_manager.clone();
-        let script = redis::Script::new(script);
-        script.prepare_invoke().load_async(&mut con).await?;
         Ok(())
     }
 
@@ -384,7 +398,7 @@ impl AsyncRedisStorage {
         &self,
         counters: &[Counter],
     ) -> Result<Vec<(u64, Duration)>, StorageErr> {
-        let mut con = self.conn_manager.clone();
+        let mut con = self.provider.acquire().await?;
 
         let script = redis::Script::new(VALUES_AND_TTLS);
         let mut invocation = script.prepare_invoke();
@@ -413,14 +427,27 @@ impl AsyncRedisStorage {
 }
 
 #[cfg(test)]
+pub(super) async fn test_provider(url: &str) -> Arc<redis::aio::ConnectionManager> {
+    let config = redis::aio::ConnectionManagerConfig::default()
+        .set_connection_timeout(None)
+        .set_response_timeout(None);
+    let client = redis::Client::open(url).unwrap();
+    Arc::new(
+        redis::aio::ConnectionManager::new_with_config(client, config)
+            .await
+            .unwrap(),
+    )
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_provider;
     use crate::counter::Counter;
     use crate::limit::{Context, Expression, Limit};
     use crate::reservation::ReservationId;
     use crate::storage::keys::key_for_reservations;
     use crate::storage::redis::AsyncRedisStorage;
     use crate::storage::{AsyncCounterStorage, Authorization};
-    use redis::ErrorKind;
     use serial_test::serial;
     use std::sync::Arc;
     use std::time::Duration;
@@ -439,26 +466,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn errs_on_bad_url() {
-        let result = AsyncRedisStorage::new("cassandra://127.0.0.1:6379").await;
-        assert!(result.is_err());
-        assert_eq!(result.err().unwrap().kind(), ErrorKind::InvalidClientConfig);
-    }
-
-    #[tokio::test]
-    async fn errs_on_connection_issue() {
-        let result = AsyncRedisStorage::new("redis://127.0.0.1:21").await;
-        assert!(result.is_err());
-        let error = result.err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::Io);
-        assert!(error.is_connection_refusal())
-    }
-
-    #[tokio::test]
     #[serial]
     async fn does_not_apply_default_response_timeout() {
         let redis_url = "redis://127.0.0.1:6379";
-        let storage = AsyncRedisStorage::new(redis_url).await.unwrap();
+        let storage = AsyncRedisStorage::from_provider(test_provider(redis_url).await);
         let mut connection = redis::Client::open(redis_url)
             .unwrap()
             .get_multiplexed_async_connection()
@@ -486,12 +497,11 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn check_and_update_reloads_missing_script() {
-        let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let storage =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         storage.clear().await.unwrap();
         let mut counters = vec![counter("async_missing_script", 10)];
-        let mut connection = storage.conn_manager.clone();
+        let mut connection = storage.provider.acquire().await.unwrap();
 
         redis::cmd("SCRIPT")
             .arg("FLUSH")
@@ -512,9 +522,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn reserve_with_hold_amount_zero_creates_no_entry() {
-        let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let storage =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         storage.clear().await.unwrap();
         let mut counters = vec![counter("async_reserve_hold_zero_test", 10)];
         let reservation_id = ReservationId::new();
@@ -531,7 +540,7 @@ mod tests {
             .unwrap();
         assert!(matches!(auth, Authorization::Ok));
 
-        let mut con = storage.conn_manager.clone();
+        let mut con = storage.provider.acquire().await.unwrap();
         let reservations_key = key_for_reservations(&counters[0]);
         let exists: bool = redis::cmd("EXISTS")
             .arg(&reservations_key)
@@ -550,9 +559,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn reserve_with_check_amount_zero_creates_no_reservation_entry() {
-        let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let storage =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         storage.clear().await.unwrap();
         let mut counters = vec![counter("async_reserve_check_zero_test", 10)];
         let reservation_id = ReservationId::new();
@@ -569,7 +577,7 @@ mod tests {
             .unwrap();
         assert!(matches!(auth, Authorization::Ok));
 
-        let mut con = storage.conn_manager.clone();
+        let mut con = storage.provider.acquire().await.unwrap();
         let reservations_key = key_for_reservations(&counters[0]);
         let exists: bool = redis::cmd("EXISTS")
             .arg(&reservations_key)
@@ -588,9 +596,8 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn remaining_reflects_hold_amount_not_check_amount() {
-        let storage = AsyncRedisStorage::new("redis://127.0.0.1:6379")
-            .await
-            .unwrap();
+        let storage =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
         storage.clear().await.unwrap();
         // max_value=1000, requesting/checking 500 but policy (e.g. max_fraction) clamps
         // the actual hold down to 100.
@@ -627,5 +634,261 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(auth2, Authorization::Ok));
+    }
+    #[tokio::test]
+    #[serial]
+    async fn injected_storage_retains_existing_counters_with_new_maximum() {
+        let original =
+            AsyncRedisStorage::from_provider(test_provider("redis://127.0.0.1:6379").await);
+        original.clear().await.unwrap();
+        original
+            .update_counter(&counter("provider_existing", 10), 7)
+            .await
+            .unwrap();
+
+        let manager = redis::aio::ConnectionManager::new(
+            redis::Client::open("redis://127.0.0.1:6379").unwrap(),
+        )
+        .await
+        .unwrap();
+        let injected = AsyncRedisStorage::from_provider(Arc::new(manager));
+        let mut counters = vec![counter("provider_existing", 20)];
+        assert!(matches!(
+            injected.check(&mut counters, 0).await.unwrap(),
+            Authorization::Ok
+        ));
+        assert_eq!(counters[0].remaining(), Some(13));
+        assert_eq!(
+            original
+                .get_counters(&std::collections::HashSet::from([Arc::new(
+                    counters[0].limit().clone()
+                )]))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    mod provider {
+        use super::*;
+        use crate::storage::keys::{key_for_counter, key_for_counters_of_limit};
+        use crate::storage::redis::scripts::{SCRIPT_UPDATE_COUNTER, VALUES_AND_TTLS};
+        use crate::storage::redis::{AsyncRedisConnection, AsyncRedisConnectionProvider};
+        use async_trait::async_trait;
+        use redis::aio::ConnectionLike;
+        use redis::{Cmd, Pipeline, RedisFuture, Value};
+        use redis_test::{MockCmd, MockRedisConnection};
+        use std::error::Error;
+        use std::io;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Mutex, MutexGuard};
+
+        struct Provider {
+            connection: Mutex<MockRedisConnection>,
+            acquisitions: AtomicUsize,
+        }
+
+        impl Provider {
+            fn new(commands: Vec<MockCmd>) -> Arc<Self> {
+                Arc::new(Self {
+                    connection: Mutex::new(
+                        MockRedisConnection::new(commands).assert_all_commands_consumed(),
+                    ),
+                    acquisitions: AtomicUsize::new(0),
+                })
+            }
+        }
+
+        struct Lease<'a> {
+            guard: MutexGuard<'a, MockRedisConnection>,
+            _not_sync: std::cell::Cell<()>,
+        }
+
+        impl ConnectionLike for Lease<'_> {
+            fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+                self.guard.req_packed_command(cmd)
+            }
+
+            fn req_packed_commands<'a>(
+                &'a mut self,
+                pipeline: &'a Pipeline,
+                offset: usize,
+                count: usize,
+            ) -> RedisFuture<'a, Vec<Value>> {
+                self.guard.req_packed_commands(pipeline, offset, count)
+            }
+
+            fn get_db(&self) -> i64 {
+                self.guard.get_db()
+            }
+        }
+
+        #[async_trait]
+        impl AsyncRedisConnectionProvider for Provider {
+            async fn acquire(
+                &self,
+            ) -> Result<AsyncRedisConnection<'_>, crate::storage::StorageErr> {
+                self.acquisitions.fetch_add(1, Ordering::SeqCst);
+                let guard = self.connection.try_lock().map_err(|error| {
+                    crate::storage::StorageErr::with_source(
+                        "connection already leased",
+                        error,
+                        false,
+                    )
+                })?;
+                Ok(AsyncRedisConnection::new(Lease {
+                    guard,
+                    _not_sync: std::cell::Cell::new(()),
+                }))
+            }
+        }
+
+        fn read(counter: &Counter) -> Cmd {
+            let mut command = redis::cmd("EVALSHA");
+            command
+                .arg(redis::Script::new(VALUES_AND_TTLS).get_hash())
+                .arg(1)
+                .arg(key_for_counter(counter));
+            command
+        }
+
+        fn write(counter: &Counter) -> Pipeline {
+            let mut pipeline = redis::pipe();
+            pipeline
+                .invoke_script(
+                    redis::Script::new(SCRIPT_UPDATE_COUNTER)
+                        .key(key_for_counter(counter))
+                        .key(key_for_counters_of_limit(counter.limit()))
+                        .arg(60)
+                        .arg(1),
+                )
+                .ignore();
+            pipeline
+        }
+
+        #[test]
+        fn construction_and_clone_do_not_acquire() {
+            let provider = Provider::new(vec![]);
+            let storage = AsyncRedisStorage::from_provider(provider.clone());
+            let _clone = storage.clone();
+            assert_eq!(provider.acquisitions.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn check_and_update_uses_one_lease_and_releases_on_error() {
+            for fails in [false, true] {
+                let counter = counter("provider_single_lease", 10);
+                let response = if fails {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "write timed out").into())
+                } else {
+                    Ok(Value::Nil)
+                };
+                let provider = Provider::new(vec![
+                    MockCmd::new(read(&counter), Ok(vec![Value::Int(0), Value::Int(60_000)])),
+                    MockCmd::with_values(write(&counter), response.map(|v| vec![v])),
+                ]);
+                let storage = AsyncRedisStorage::from_provider(provider.clone());
+                let result = storage.check_and_update(&mut vec![counter], 1).await;
+                if fails {
+                    assert!(result.err().unwrap().is_transient());
+                } else {
+                    assert!(matches!(result.unwrap(), Authorization::Ok));
+                }
+                assert_eq!(provider.acquisitions.load(Ordering::SeqCst), 1);
+                assert!(provider.connection.try_lock().is_ok());
+            }
+        }
+
+        #[tokio::test]
+        async fn update_recovers_missing_script_on_same_lease() {
+            let counter = counter("provider_missing_script", 10);
+            let script = redis::Script::new(SCRIPT_UPDATE_COUNTER);
+            let mut eval = redis::cmd("EVALSHA");
+            eval.arg(script.get_hash())
+                .arg(2)
+                .arg(key_for_counter(&counter))
+                .arg(key_for_counters_of_limit(counter.limit()))
+                .arg(60)
+                .arg(1);
+            let provider = Provider::new(vec![
+                MockCmd::new(
+                    eval.clone(),
+                    Err::<Value, _>(redis::RedisError::from((
+                        redis::ErrorKind::Server(redis::ServerErrorKind::NoScript),
+                        "missing script",
+                    ))),
+                ),
+                MockCmd::new(
+                    redis::cmd("SCRIPT").arg("LOAD").arg(SCRIPT_UPDATE_COUNTER),
+                    Ok(script.get_hash()),
+                ),
+                MockCmd::new(eval, Ok(Value::Nil)),
+            ]);
+            let storage = AsyncRedisStorage::from_provider(provider.clone());
+            storage.update_counter(&counter, 1).await.unwrap();
+            assert_eq!(provider.acquisitions.load(Ordering::SeqCst), 1);
+            assert!(provider.connection.try_lock().is_ok());
+        }
+
+        #[tokio::test]
+        async fn administrative_operations_return_leases() {
+            let counter = counter("provider_admin", 10);
+            let key = key_for_counter(&counter);
+            let index = key_for_counters_of_limit(counter.limit());
+            let members = || {
+                MockCmd::new(
+                    redis::cmd("SMEMBERS").arg(&index),
+                    Ok(vec![Value::BulkString(key.clone())]),
+                )
+            };
+            let provider = Provider::new(vec![
+                members(),
+                MockCmd::new(redis::cmd("GET").arg(&key), Ok(7_i64)),
+                MockCmd::new(redis::cmd("TTL").arg(&key), Ok(30_i64)),
+                members(),
+                MockCmd::new(redis::cmd("DEL").arg(&key), Ok(1_i64)),
+                MockCmd::new(redis::cmd("DEL").arg(&index), Ok(1_i64)),
+            ]);
+            let storage = AsyncRedisStorage::from_provider(provider.clone());
+            let limits = std::collections::HashSet::from([Arc::new(counter.limit().clone())]);
+            let counters = storage.get_counters(&limits).await.unwrap();
+            assert_eq!(counters.len(), 1);
+            assert_eq!(counters.iter().next().unwrap().remaining(), Some(3));
+            assert_eq!(provider.acquisitions.load(Ordering::SeqCst), 1);
+            storage.delete_counters(&limits).await.unwrap();
+            assert_eq!(provider.acquisitions.load(Ordering::SeqCst), 2);
+            assert!(provider.connection.try_lock().is_ok());
+        }
+
+        #[tokio::test]
+        async fn acquisition_error_retains_cause_and_classification() {
+            struct Unavailable;
+            #[async_trait]
+            impl AsyncRedisConnectionProvider for Unavailable {
+                async fn acquire(
+                    &self,
+                ) -> Result<AsyncRedisConnection<'_>, crate::storage::StorageErr> {
+                    Err(crate::storage::StorageErr::with_source(
+                        "pool unavailable",
+                        io::Error::new(io::ErrorKind::TimedOut, "acquisition timeout"),
+                        true,
+                    ))
+                }
+            }
+            let storage = AsyncRedisStorage::from_provider(Arc::new(Unavailable));
+            let error = storage.clear().await.unwrap_err();
+            assert_eq!(error.msg(), "pool unavailable");
+            assert!(error.is_transient());
+            assert_eq!(
+                error
+                    .source()
+                    .unwrap()
+                    .downcast_ref::<io::Error>()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
     }
 }
