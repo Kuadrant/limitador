@@ -31,7 +31,7 @@ impl CounterStorage for InMemoryStorage {
                 .unwrap_or_default()
         };
 
-        Ok(counter.max_value() >= value + delta)
+        Ok(counter.max_value() >= value.saturating_add(delta))
     }
 
     #[tracing::instrument(skip_all)]
@@ -85,7 +85,7 @@ impl CounterStorage for InMemoryStorage {
         let mut process_counter =
             |counter: &mut Counter, value: u64, delta: u64| -> Option<Authorization> {
                 if load_counters {
-                    let remaining = counter.max_value().checked_sub(value + delta);
+                    let remaining = counter.max_value().checked_sub(value.saturating_add(delta));
                     counter.set_remaining(remaining.unwrap_or_default());
                     if first_limited.is_none() && remaining.is_none() {
                         first_limited = Some(Authorization::Limited(
@@ -162,8 +162,14 @@ impl CounterStorage for InMemoryStorage {
         for limit in limits {
             for (counter, expiring_value) in self.counters_in_namespace(limit.namespace()) {
                 let mut counter_with_val = counter.clone();
-                counter_with_val
-                    .set_remaining(counter_with_val.max_value() - expiring_value.value());
+                if let Some(live) = limits.get(counter_with_val.limit()) {
+                    counter_with_val.update_to_limit(Arc::clone(live));
+                }
+                counter_with_val.set_remaining(
+                    counter_with_val
+                        .max_value()
+                        .saturating_sub(expiring_value.value()),
+                );
                 counter_with_val.set_expires_in(expiring_value.ttl());
                 if counter_with_val.expires_in().unwrap() > Duration::ZERO {
                     res.insert(counter_with_val);
@@ -172,10 +178,14 @@ impl CounterStorage for InMemoryStorage {
         }
 
         for (counter, expiring_value) in self.qualified_counters.iter() {
-            if limits.contains(counter.limit()) {
+            if let Some(live) = limits.get(counter.limit()) {
                 let mut counter_with_val = counter.deref().clone();
-                counter_with_val
-                    .set_remaining(counter_with_val.max_value() - expiring_value.value());
+                counter_with_val.update_to_limit(Arc::clone(live));
+                counter_with_val.set_remaining(
+                    counter_with_val
+                        .max_value()
+                        .saturating_sub(expiring_value.value()),
+                );
                 counter_with_val.set_expires_in(expiring_value.ttl());
                 if counter_with_val.expires_in().unwrap() > Duration::ZERO {
                     res.insert(counter_with_val);
@@ -258,7 +268,7 @@ impl InMemoryStorage {
 
     fn counter_is_within_limits(counter: &Counter, current_val: Option<&u64>, delta: u64) -> bool {
         match current_val {
-            Some(current_val) => current_val + delta <= counter.max_value(),
+            Some(current_val) => current_val.saturating_add(delta) <= counter.max_value(),
             None => counter.max_value() >= delta,
         }
     }

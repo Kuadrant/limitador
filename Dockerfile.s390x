@@ -2,7 +2,7 @@
 # Build Stage: cross-compile for s390x (IBM z/Architecture)
 # ------------------------------------------------------------------------------
 
-FROM --platform=${BUILDPLATFORM} rust:1.88 AS limitador-build
+FROM --platform=${BUILDPLATFORM} rust:1.89 AS limitador-build
 
 RUN apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends protobuf-compiler clang \

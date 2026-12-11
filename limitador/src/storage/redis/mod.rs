@@ -51,7 +51,7 @@ pub fn is_limited(
         // remaining  = max - (curr_val + delta)
         let remaining = counter
             .max_value()
-            .checked_sub((counter_vals[i].unwrap_or(0) as u64) + delta);
+            .checked_sub((counter_vals[i].unwrap_or(0) as u64).saturating_add(delta));
         counter.set_remaining(remaining.unwrap_or_default());
         let expires_in = counter_ttls_msecs[i]
             .map(|x| {

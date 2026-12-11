@@ -186,9 +186,14 @@ impl CounterStorage for CrInMemoryStorage {
         let mut res = HashSet::new();
         let limits_map = self.limits.read().unwrap();
         for counter_entry in limits_map.values() {
-            if limits.contains(counter_entry.counter.limit()) {
+            if let Some(live) = limits.get(counter_entry.counter.limit()) {
                 let mut counter: Counter = counter_entry.counter.clone();
-                counter.set_remaining(counter.max_value() - counter_entry.value.read());
+                counter.update_to_limit(Arc::clone(live));
+                counter.set_remaining(
+                    counter
+                        .max_value()
+                        .saturating_sub(counter_entry.value.read()),
+                );
                 counter.set_expires_in(counter_entry.value.ttl());
                 if counter.expires_in().unwrap() > Duration::ZERO {
                     res.insert(counter);
