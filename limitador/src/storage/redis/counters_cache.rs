@@ -105,7 +105,7 @@ impl CachedCounterValue {
 
     fn revert_writes(&self, writes: u64) -> Result<(), ()> {
         let newer = self.initial_value.load(Ordering::SeqCst);
-        if newer > writes {
+        if newer >= writes {
             return match self.initial_value.compare_exchange(
                 newer,
                 newer - writes,
@@ -417,6 +417,44 @@ mod tests {
             value.delta(&counter, 5);
             assert_eq!(value.pending_writes(), Ok(5));
             assert_eq!(value.pending_writes(), Ok(0));
+        }
+
+        #[test]
+        fn restores_pending_writes_after_failed_flush() {
+            for initial_value in [0, 7] {
+                for additional_writes in [0, 2] {
+                    let counter = test_counter(20, None);
+                    let value = CachedCounterValue::from_authority(&counter, initial_value);
+                    value.delta(&counter, 3);
+                    assert_eq!(value.pending_writes(), Ok(3));
+
+                    value.delta(&counter, additional_writes);
+                    assert_eq!(value.revert_writes(3), Ok(()));
+
+                    assert_eq!(value.hits(&counter), initial_value + 3 + additional_writes);
+                    assert_eq!(value.pending_writes(), Ok(3 + additional_writes));
+                    assert_eq!(value.pending_writes(), Ok(0));
+                }
+            }
+        }
+
+        #[test]
+        fn rollback_does_not_restore_writes_from_previous_window() {
+            let counter = test_counter(20, None);
+            let value = CachedCounterValue::from_authority(&counter, 0);
+            value.delta(&counter, 3);
+            assert_eq!(value.pending_writes(), Ok(3));
+
+            value.add_from_authority(
+                0,
+                SystemTime::now() - Duration::from_secs(1),
+                counter.max_value(),
+            );
+            value.delta(&counter, 2);
+            assert_eq!(value.revert_writes(3), Ok(()));
+
+            assert_eq!(value.hits(&counter), 2);
+            assert_eq!(value.pending_writes(), Ok(2));
         }
 
         #[test]
