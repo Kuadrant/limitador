@@ -31,7 +31,7 @@ impl CounterStorage for InMemoryStorage {
                 .unwrap_or_default()
         };
 
-        Ok(counter.max_value() >= value + delta)
+        Ok(counter.max_value() >= value.saturating_add(delta))
     }
 
     #[tracing::instrument(skip_all)]
@@ -85,7 +85,7 @@ impl CounterStorage for InMemoryStorage {
         let mut process_counter =
             |counter: &mut Counter, value: u64, delta: u64| -> Option<Authorization> {
                 if load_counters {
-                    let remaining = counter.max_value().checked_sub(value + delta);
+                    let remaining = counter.max_value().checked_sub(value.saturating_add(delta));
                     counter.set_remaining(remaining.unwrap_or_default());
                     if first_limited.is_none() && remaining.is_none() {
                         first_limited = Some(Authorization::Limited(
@@ -268,7 +268,7 @@ impl InMemoryStorage {
 
     fn counter_is_within_limits(counter: &Counter, current_val: Option<&u64>, delta: u64) -> bool {
         match current_val {
-            Some(current_val) => current_val + delta <= counter.max_value(),
+            Some(current_val) => current_val.saturating_add(delta) <= counter.max_value(),
             None => counter.max_value() >= delta,
         }
     }

@@ -42,7 +42,9 @@ impl AsyncCounterStorage for AsyncRedisStorage {
             .instrument(info_span!("datastore"))
             .await?
         {
-            Some(val) => Ok(u64::try_from(val).unwrap_or(0) + delta <= counter.max_value()),
+            Some(val) => {
+                Ok(u64::try_from(val).unwrap_or(0).saturating_add(delta) <= counter.max_value())
+            }
             None => Ok(counter.max_value().checked_sub(delta).is_some()),
         }
     }
@@ -101,9 +103,11 @@ impl AsyncCounterStorage for AsyncRedisStorage {
 
             for (i, counter) in counters.iter().enumerate() {
                 // remaining  = max - (curr_val + delta)
-                let remaining = counter
-                    .max_value()
-                    .checked_sub(u64::try_from(counter_vals[i].unwrap_or(0)).unwrap_or(0) + delta);
+                let remaining = counter.max_value().checked_sub(
+                    u64::try_from(counter_vals[i].unwrap_or(0))
+                        .unwrap_or(0)
+                        .saturating_add(delta),
+                );
                 if remaining.is_none() {
                     return Ok(Authorization::Limited(
                         counter.limit().name().map(|n| n.to_owned()),
