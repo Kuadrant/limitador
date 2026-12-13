@@ -12,7 +12,7 @@ on:
 jobs:
   bench:
     name: Benchmark
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - uses: supercharge/redis-github-action@1.8.1

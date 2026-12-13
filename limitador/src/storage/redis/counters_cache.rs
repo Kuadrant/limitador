@@ -100,12 +100,12 @@ impl CachedCounterValue {
     fn no_pending_writes(&self) -> bool {
         let start = self.initial_value.load(Ordering::SeqCst);
         let value = self.value.value_at(SystemTime::now());
-        value - start == 0
+        value.checked_sub(start).unwrap_or(value) == 0
     }
 
     fn revert_writes(&self, writes: u64) -> Result<(), ()> {
         let newer = self.initial_value.load(Ordering::SeqCst);
-        if newer > writes {
+        if newer >= writes {
             return match self.initial_value.compare_exchange(
                 newer,
                 newer - writes,
@@ -124,7 +124,10 @@ impl CachedCounterValue {
     }
 
     pub fn remaining(&self, counter: &Counter) -> u64 {
-        counter.max_value() - self.hits(counter)
+        // Saturating: a counter can overshoot its limit (see `add_from_authority`'s
+        // `counter_overshoot`, and uncapped `update_counter` deltas from Report/Commit), so
+        // `hits` may exceed `max_value` - a plain subtraction would underflow.
+        counter.max_value().saturating_sub(self.hits(counter))
     }
 
     pub fn is_limited(&self, counter: &Counter, delta: u64) -> bool {
@@ -417,6 +420,44 @@ mod tests {
         }
 
         #[test]
+        fn restores_pending_writes_after_failed_flush() {
+            for initial_value in [0, 7] {
+                for additional_writes in [0, 2] {
+                    let counter = test_counter(20, None);
+                    let value = CachedCounterValue::from_authority(&counter, initial_value);
+                    value.delta(&counter, 3);
+                    assert_eq!(value.pending_writes(), Ok(3));
+
+                    value.delta(&counter, additional_writes);
+                    assert_eq!(value.revert_writes(3), Ok(()));
+
+                    assert_eq!(value.hits(&counter), initial_value + 3 + additional_writes);
+                    assert_eq!(value.pending_writes(), Ok(3 + additional_writes));
+                    assert_eq!(value.pending_writes(), Ok(0));
+                }
+            }
+        }
+
+        #[test]
+        fn rollback_does_not_restore_writes_from_previous_window() {
+            let counter = test_counter(20, None);
+            let value = CachedCounterValue::from_authority(&counter, 0);
+            value.delta(&counter, 3);
+            assert_eq!(value.pending_writes(), Ok(3));
+
+            value.add_from_authority(
+                0,
+                SystemTime::now() - Duration::from_secs(1),
+                counter.max_value(),
+            );
+            value.delta(&counter, 2);
+            assert_eq!(value.revert_writes(3), Ok(()));
+
+            assert_eq!(value.hits(&counter), 2);
+            assert_eq!(value.pending_writes(), Ok(2));
+        }
+
+        #[test]
         fn no_pending_writes() {
             let counter = test_counter(10, None);
             let value = CachedCounterValue::from_authority(&counter, 0);
@@ -424,6 +465,26 @@ mod tests {
             assert!(value.no_pending_writes().not());
             assert!(value.pending_writes().is_ok());
             assert!(value.no_pending_writes());
+        }
+
+        #[test]
+        fn no_pending_writes_once_the_window_elapsed() {
+            let counter = test_counter(10, None);
+            let value = CachedCounterValue::from_authority(&counter, 0);
+            value.delta(&counter, 5);
+            assert!(value.pending_writes().is_ok()); // flushed: initial_value -> 5
+            assert!(value.no_pending_writes());
+
+            // the window elapses: self.value reads 0 again, while initial_value
+            // still holds the writes of the window that just ended
+            value.add_from_authority(
+                0,
+                SystemTime::now() - Duration::from_secs(1),
+                counter.max_value(),
+            );
+            assert_eq!(value.hits(&counter), 0);
+            assert!(value.no_pending_writes());
+            assert_eq!(value.pending_writes_and_value(), Ok((0, 0)));
         }
 
         #[test]
@@ -476,6 +537,19 @@ mod tests {
             assert!(value.is_limited(&counter, 1).not());
             assert!(value.is_limited(&counter, remaining).not());
             assert!(value.is_limited(&counter, remaining + 1));
+        }
+
+        // Regression test: a counter can overshoot its limit (uncapped `update_counter` deltas
+        // from Report/Commit, or an over-limit value folded in by `add_from_authority`), so
+        // `hits` may exceed `max_value`. `remaining` must saturate to 0 rather than underflow -
+        // which would panic in debug builds and wrap to a huge value in release.
+        #[test]
+        fn remaining_saturates_when_overshooting_the_limit() {
+            let counter = test_counter(10, None);
+            let value = CachedCounterValue::from_authority(&counter, 0);
+            value.delta(&counter, 15);
+            assert_eq!(value.hits(&counter), 15);
+            assert_eq!(value.remaining(&counter), 0);
         }
     }
 
