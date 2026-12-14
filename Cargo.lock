@@ -1998,7 +1998,7 @@ dependencies = [
 
 [[package]]
 name = "limitador"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "limitador-server"
-version = "2.4.2"
+version = "2.4.3"
 dependencies = [
  "actix-rt",
  "actix-web",
