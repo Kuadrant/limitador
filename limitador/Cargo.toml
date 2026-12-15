@@ -55,6 +55,7 @@ prost-types = { version = "0.13.3", optional = true }
 cel = { version = "0.16", default-features = false, features = ["regex", "chrono"] }
 
 [dev-dependencies]
+deadpool = { version = "0.13", default-features = false, features = ["managed"] }
 serial_test = "3.0"
 criterion = { version = "0.5.1", features = ["html_reports", "async_tokio"] }
 redis-test = { version = "1.0.4", features = ["aio"] }

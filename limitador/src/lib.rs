@@ -15,20 +15,21 @@
 //! let rate_limiter = RateLimiter::new(1000);
 //! ```
 //!
-//! To use Redis:
-//! ```no_run
+//! To use blocking Redis with an application-owned pool:
+//! ```
 //! #[cfg(feature = "redis_storage")]
 //! # {
 //! use limitador::RateLimiter;
 //! use limitador::storage::redis::RedisStorage;
+//! use std::sync::Arc;
 //!
-//! // Default redis URL (redis://localhost:6379).
-//! let rate_limiter = RateLimiter::new_with_storage(Box::new(RedisStorage::default()));
-//!
-//! // Custom redis URL
-//! let rate_limiter = RateLimiter::new_with_storage(
-//!     Box::new(RedisStorage::new("redis://127.0.0.1:7777").unwrap())
-//! );
+//! fn limiter_with_pool<M>(pool: r2d2::Pool<M>) -> RateLimiter
+//! where
+//!     M: r2d2::ManageConnection<Connection: redis::ConnectionLike>,
+//! {
+//!     let storage = RedisStorage::from_provider(Arc::new(pool));
+//!     RateLimiter::new_with_storage(Box::new(storage))
+//! }
 //! # }
 //! ```
 //!
@@ -151,11 +152,14 @@
 //! # {
 //! use limitador::AsyncRateLimiter;
 //! use limitador::storage::redis::AsyncRedisStorage;
+//! use redis::aio::ConnectionManager;
+//! use std::sync::Arc;
 //!
 //! async {
-//!     let rate_limiter = AsyncRateLimiter::new_with_storage(
-//!         Box::new(AsyncRedisStorage::new("redis://127.0.0.1:7777").await.unwrap())
-//!     );
+//!     let client = redis::Client::open("redis://127.0.0.1:7777").unwrap();
+//!     let provider = Arc::new(ConnectionManager::new(client).await.unwrap());
+//!     let storage = AsyncRedisStorage::from_provider(provider);
+//!     let rate_limiter = AsyncRateLimiter::new_with_storage(Box::new(storage));
 //! };
 //! # }
 //! ```
@@ -169,6 +173,8 @@
 //! use limitador::AsyncRateLimiter;
 //! use limitador::limit::Limit;
 //! use limitador::storage::redis::AsyncRedisStorage;
+//! use redis::aio::ConnectionManager;
+//! use std::sync::Arc;
 //! let limit = Limit::new(
 //!      "my_namespace",
 //!      10,
@@ -178,9 +184,10 @@
 //! );
 //!
 //! async {
-//!     let rate_limiter = AsyncRateLimiter::new_with_storage(
-//!         Box::new(AsyncRedisStorage::new("redis://127.0.0.1:7777").await.unwrap())
-//!     );
+//!     let client = redis::Client::open("redis://127.0.0.1:7777").unwrap();
+//!     let provider = Arc::new(ConnectionManager::new(client).await.unwrap());
+//!     let storage = AsyncRedisStorage::from_provider(provider);
+//!     let rate_limiter = AsyncRateLimiter::new_with_storage(Box::new(storage));
 //!     rate_limiter.add_limit(limit);
 //! };
 //! # }
