@@ -1958,7 +1958,6 @@ dependencies = [
  "paste",
  "postcard",
  "prost 0.13.5",
- "prost-types 0.13.5",
  "r2d2",
  "rand 0.10.1",
  "redis",
