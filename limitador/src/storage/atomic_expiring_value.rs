@@ -8,6 +8,19 @@ pub(crate) struct AtomicExpiringValue {
     expiry: AtomicExpiryTime,
 }
 
+/// Adds delta to value, saturating at u64::MAX instead of wrapping, and
+/// returns the resulting value.
+fn saturating_fetch_add(value: &AtomicU64, delta: u64) -> u64 {
+    let mut current = value.load(Ordering::SeqCst);
+    loop {
+        let new = current.saturating_add(delta);
+        match value.compare_exchange_weak(current, new, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return new,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 impl AtomicExpiringValue {
     pub fn new(value: u64, expiry: SystemTime) -> Self {
         Self {
@@ -30,7 +43,7 @@ impl AtomicExpiringValue {
     #[cfg(feature = "redis_storage")]
     pub fn add_and_set_expiry(&self, delta: u64, expiry: SystemTime) -> u64 {
         self.expiry.update(expiry);
-        self.value.fetch_add(delta, Ordering::SeqCst) + delta
+        saturating_fetch_add(&self.value, delta)
     }
 
     pub fn update(&self, delta: u64, ttl: Duration, when: SystemTime) -> u64 {
@@ -38,7 +51,7 @@ impl AtomicExpiringValue {
             self.value.store(delta, Ordering::SeqCst);
             return delta;
         }
-        self.value.fetch_add(delta, Ordering::SeqCst) + delta
+        saturating_fetch_add(&self.value, delta)
     }
 
     pub fn ttl(&self) -> Duration {
@@ -214,6 +227,18 @@ mod tests {
         assert_eq!(val.ttl(), Duration::ZERO);
         val.update(3, Duration::from_secs(10), now);
         assert_eq!(val.value_at(now - Duration::from_secs(1)), 3);
+    }
+
+    #[test]
+    fn update_does_not_wrap_on_large_delta() {
+        let now = SystemTime::now();
+        let val = AtomicExpiringValue::new(u64::MAX - 5, now + Duration::from_secs(10));
+        val.update(10, Duration::from_secs(10), now);
+        assert!(
+            val.value_at(now) >= u64::MAX - 5,
+            "counter decreased to {}",
+            val.value_at(now)
+        );
     }
 
     #[test]

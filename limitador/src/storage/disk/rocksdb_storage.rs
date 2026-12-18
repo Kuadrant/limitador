@@ -31,7 +31,7 @@ impl CounterStorage for RocksDbStorage {
     fn is_within_limits(&self, counter: &Counter, delta: u64) -> Result<bool, StorageErr> {
         let key = key_for_counter(counter);
         let value = self.insert_or_update(&key, counter, 0)?;
-        Ok(counter.max_value() >= value.value() + delta)
+        Ok(counter.max_value() >= value.value().saturating_add(delta))
     }
 
     #[tracing::instrument(skip_all)]
@@ -223,7 +223,7 @@ impl RocksDbStorage {
             // compensates for its own persisted delta afterward (see `RateLimiter`).
             counter.set_remaining(counter.max_value().saturating_sub(val));
 
-            if first_limited.is_none() && counter.max_value() < val + delta {
+            if first_limited.is_none() && counter.max_value() < val.saturating_add(delta) {
                 first_limited = Some(Authorization::Limited(
                     counter.limit().name().map(|n| n.to_string()),
                 ));
@@ -293,7 +293,7 @@ impl RocksDbStorage {
                 slice.try_into()?
             }
         };
-        if value.value_at(now) + delta <= counter.max_value() {
+        if value.value_at(now).saturating_add(delta) <= counter.max_value() {
             let expiring_value =
                 ExpiringValue::new(delta, now + Duration::from_secs(counter.limit().seconds()));
             let span = debug_span!("datastore");

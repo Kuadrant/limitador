@@ -48,7 +48,15 @@ impl CachedCounterValue {
         if new_val > max_value {
             histogram!("counter_overshoot").record((new_val - max_value) as f64);
         }
-        self.initial_value.fetch_add(delta, Ordering::SeqCst);
+        let mut current = self.initial_value.load(Ordering::SeqCst);
+        while let Err(actual) = self.initial_value.compare_exchange_weak(
+            current,
+            current.saturating_add(delta),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            current = actual;
+        }
         self.from_authority.store(true, Ordering::Release);
     }
 

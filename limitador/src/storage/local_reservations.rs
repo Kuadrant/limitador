@@ -113,7 +113,7 @@ impl LocalReservationRegistry {
                     .iter()
                     .filter(|e| e.is_live_at(now))
                     .map(|e| e.amount())
-                    .sum()
+                    .fold(0u64, u64::saturating_add)
             })
             .unwrap_or_default()
     }
@@ -140,7 +140,9 @@ impl LocalReservationRegistry {
             let outstanding = self.outstanding(counter, now);
             outstanding_by_counter.push(outstanding);
 
-            let total = value + outstanding + request.check_amount;
+            let total = value
+                .saturating_add(outstanding)
+                .saturating_add(request.check_amount);
             if first_limited.is_none() && total > counter.max_value() {
                 first_limited = Some(Authorization::Limited(
                     counter.limit().name().map(|n| n.to_owned()),
@@ -166,9 +168,11 @@ impl LocalReservationRegistry {
             let expires_at = std::cmp::min(now + request.ttl, now + *window_ttl);
             expires_at_by_counter.push(expires_at);
 
-            let remaining = counter
-                .max_value()
-                .checked_sub(value + outstanding + granted_hold);
+            let remaining = counter.max_value().checked_sub(
+                value
+                    .saturating_add(*outstanding)
+                    .saturating_add(granted_hold),
+            );
             counter.set_remaining(remaining.unwrap_or_default());
             counter.set_expires_in(*window_ttl);
         }
