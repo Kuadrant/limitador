@@ -102,6 +102,8 @@ Pinned references are refreshed monthly by the [ratchet-update](.github/workflow
 
 ## Contributing
 
+Before opening a pull request, read the [contributing guide](CONTRIBUTING.md).
+
 Join us on the [#kuadrant](https://kubernetes.slack.com/archives/C05J0D0V525) channel in the Kubernetes Slack workspace,
 for live discussions about the roadmap and more.
 
