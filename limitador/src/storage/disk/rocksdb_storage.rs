@@ -31,7 +31,9 @@ impl CounterStorage for RocksDbStorage {
     fn is_within_limits(&self, counter: &Counter, delta: u64) -> Result<bool, StorageErr> {
         let key = key_for_counter(counter);
         let value = self.insert_or_update(&key, counter, 0)?;
-        Ok(counter.max_value() >= value.value() + delta)
+        // Saturating: a huge delta must read as "limited", not wrap the sum back
+        // below `max_value`.
+        Ok(counter.max_value() >= value.value().saturating_add(delta))
     }
 
     #[tracing::instrument(skip_all)]
@@ -223,7 +225,9 @@ impl RocksDbStorage {
             // compensates for its own persisted delta afterward (see `RateLimiter`).
             counter.set_remaining(counter.max_value().saturating_sub(val));
 
-            if first_limited.is_none() && counter.max_value() < val + delta {
+            // Saturating: a huge delta must read as "limited", not wrap the sum back
+            // below `max_value`.
+            if first_limited.is_none() && counter.max_value() < val.saturating_add(delta) {
                 first_limited = Some(Authorization::Limited(
                     counter.limit().name().map(|n| n.to_string()),
                 ));
@@ -293,7 +297,9 @@ impl RocksDbStorage {
                 slice.try_into()?
             }
         };
-        if value.value_at(now) + delta <= counter.max_value() {
+        // Saturating: a huge delta must not wrap the sum back below `max_value`, which
+        // would both admit the write and persist a wrapped (low) counter value.
+        if value.value_at(now).saturating_add(delta) <= counter.max_value() {
             let expiring_value =
                 ExpiringValue::new(delta, now + Duration::from_secs(counter.limit().seconds()));
             let span = debug_span!("datastore");
@@ -407,5 +413,44 @@ mod tests {
             .release_reservation(&counters, &reservation_id)
             .unwrap();
         assert!(!released, "nothing should have been held to release");
+    }
+
+    // A huge delta must saturate (or be denied) rather than wrap the admission sum or
+    // the persisted counter back to a low number that reopens budget.
+
+    #[test]
+    fn check_with_a_huge_delta_does_not_wrap_into_admission() {
+        let tmp = TempDir::new().expect("We should have a dir!");
+        let storage =
+            RocksDbStorage::open(tmp.path(), OptimizeFor::Space).expect("We should have storage");
+        let c = counter(100);
+        storage.update_counter(&c, 50).unwrap();
+
+        let mut counters = vec![c];
+        let auth = storage.check(&mut counters, u64::MAX - 10).unwrap();
+        assert!(
+            matches!(auth, Authorization::Limited(_)),
+            "50 + (u64::MAX - 10) saturates above max_value, so the request must be limited"
+        );
+    }
+
+    #[test]
+    fn update_counter_with_a_huge_delta_does_not_wrap_the_stored_value() {
+        let tmp = TempDir::new().expect("We should have a dir!");
+        let storage =
+            RocksDbStorage::open(tmp.path(), OptimizeFor::Space).expect("We should have storage");
+        let c = counter(100);
+        storage.update_counter(&c, 50).unwrap();
+
+        // The gate in `insert_or_update` drops the huge delta (it would exceed max_value),
+        // and must not wrap `50 + (u64::MAX - 10)` below max_value into persisting a
+        // wrapped low counter that reopens budget.
+        storage.update_counter(&c, u64::MAX - 10).unwrap();
+
+        assert!(
+            !storage.is_within_limits(&c, 51).unwrap(),
+            "the counter must still read 50 - the huge delta must not wrap it below that"
+        );
+        assert!(storage.is_within_limits(&c, 50).unwrap());
     }
 }

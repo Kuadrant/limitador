@@ -604,4 +604,35 @@ mod tests {
         assert!(matches!(auth, Authorization::Ok));
         assert_eq!(counters[0].remaining().unwrap(), 10);
     }
+
+    // `update_counter` (the Report path) applies its delta with no admission check, so
+    // the persisted value must saturate rather than wrap back to a low number that
+    // reopens budget for the rest of the window.
+    #[test]
+    fn update_counter_saturates_instead_of_wrapping() {
+        let storage = InMemoryStorage::default();
+        let limit = Limit::new(
+            "update_counter_saturate_test",
+            100,
+            60,
+            vec![],
+            Vec::<crate::limit::Expression>::default(),
+        );
+        storage.add_counter(&limit).unwrap();
+        let counter = Counter::new(limit, &Context::default())
+            .unwrap()
+            .expect("must have a counter");
+
+        storage.update_counter(&counter, u64::MAX - 5).unwrap();
+        // Saturates at u64::MAX instead of wrapping to 4.
+        storage.update_counter(&counter, 10).unwrap();
+
+        let mut counters = vec![counter];
+        let auth = storage.check(&mut counters, 1).unwrap();
+        assert!(
+            matches!(auth, Authorization::Limited(_)),
+            "a saturated counter must deny further requests, not wrap back to a low value"
+        );
+        assert_eq!(counters[0].remaining().unwrap(), 0);
+    }
 }

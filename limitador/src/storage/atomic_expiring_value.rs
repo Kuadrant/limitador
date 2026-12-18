@@ -2,6 +2,20 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// [`AtomicU64`] has no `fetch_add` variant that saturates instead of wrapping: a wrapped
+/// counter reads back as a low value, silently reopening budget. So compare-and-swap
+/// until the saturating add lands, returning the value now stored.
+pub(crate) fn saturating_fetch_add(value: &AtomicU64, delta: u64) -> u64 {
+    let mut current = value.load(Ordering::SeqCst);
+    loop {
+        let new = current.saturating_add(delta);
+        match value.compare_exchange_weak(current, new, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return new,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct AtomicExpiringValue {
     value: AtomicU64,
@@ -30,7 +44,7 @@ impl AtomicExpiringValue {
     #[cfg(feature = "redis_storage")]
     pub fn add_and_set_expiry(&self, delta: u64, expiry: SystemTime) -> u64 {
         self.expiry.update(expiry);
-        self.value.fetch_add(delta, Ordering::SeqCst) + delta
+        saturating_fetch_add(&self.value, delta)
     }
 
     pub fn update(&self, delta: u64, ttl: Duration, when: SystemTime) -> u64 {
@@ -38,7 +52,7 @@ impl AtomicExpiringValue {
             self.value.store(delta, Ordering::SeqCst);
             return delta;
         }
-        self.value.fetch_add(delta, Ordering::SeqCst) + delta
+        saturating_fetch_add(&self.value, delta)
     }
 
     pub fn ttl(&self) -> Duration {
@@ -214,6 +228,30 @@ mod tests {
         assert_eq!(val.ttl(), Duration::ZERO);
         val.update(3, Duration::from_secs(10), now);
         assert_eq!(val.value_at(now - Duration::from_secs(1)), 3);
+    }
+
+    // A large delta must saturate the stored value at `u64::MAX`, never wrap it back
+    // to a low number that reopens budget.
+    #[test]
+    fn update_saturates_instead_of_wrapping() {
+        let now = SystemTime::now();
+        let val = AtomicExpiringValue::new(u64::MAX - 1, now + Duration::from_secs(1));
+        assert_eq!(val.update(3, Duration::from_secs(10), now), u64::MAX);
+        assert_eq!(val.value_at(now), u64::MAX);
+        // Further updates stay pinned at the maximum - the counter never decreases.
+        assert_eq!(val.update(1, Duration::from_secs(10), now), u64::MAX);
+    }
+
+    #[cfg(feature = "redis_storage")]
+    #[test]
+    fn add_and_set_expiry_saturates_instead_of_wrapping() {
+        let now = SystemTime::now();
+        let val = AtomicExpiringValue::new(u64::MAX - 1, now + Duration::from_secs(1));
+        assert_eq!(
+            val.add_and_set_expiry(3, now + Duration::from_secs(10)),
+            u64::MAX
+        );
+        assert_eq!(val.value_at(now), u64::MAX);
     }
 
     #[test]
