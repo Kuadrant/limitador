@@ -123,6 +123,16 @@ each of which being exposed a `List` of `Map` with both keys and values as `Stri
 Limitador enables the CEL [strings](https://docs.rs/cel/0.16.0/cel/extensions/fn.strings.html)
 and [lists](https://docs.rs/cel/0.16.0/cel/extensions/fn.lists.html) extensions.
 
+#### Validation
+
+A `limit` is rejected when loaded if one of its expressions calls a function Limitador doesn't provide (e.g.
+`descriptors[0].user.unknownFunction()`), constructs a message type (e.g. `NewType{a: 1}`), or if one of its `conditions` 
+can't produce a boolean value (e.g. `descriptors[0].hits + 1`). A config load-time validation is the best effort, 
+conditions such as `[42][0]`, or calls with wrong arguments, such as `'a'.trim(1)`, can still pass.
+A condition whose value depends on the request, such as `descriptors[0].flag`, is only checked when evaluated. 
+When such a condition evaluates to a non-boolean value during the request, limit evaluation fails for
+the whole call and no counters are modified, including the counters of other applicable limits.
+
 ### Counter storages
 
 Limitador will load all the `limit` definitions from the `LIMITS_FILE` and keep these in memory. To enforce these

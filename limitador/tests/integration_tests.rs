@@ -265,11 +265,18 @@ mod test {
     test_with_all_storage_impls!(is_rate_limited_returns_false_when_no_limits_in_namespace);
     test_with_all_storage_impls!(is_rate_limited_returns_false_when_no_matching_limits);
     test_with_all_storage_impls!(condition_evaluation_errors_are_returned);
+    test_with_all_storage_impls!(
+        requests_with_evaluation_errors_in_later_expressions_can_be_skipped
+    );
     test_with_all_storage_impls!(is_rate_limited_applies_limit_if_its_unconditional);
     test_with_all_storage_impls!(check_rate_limited_and_update);
     test_with_all_storage_impls!(check_rate_limited_and_update_load_counters);
     test_with_all_storage_impls!(check_rate_limited_and_update_returns_true_if_no_limits_apply);
     test_with_all_storage_impls!(check_rate_limited_and_update_applies_limit_if_its_unconditional);
+    test_with_all_storage_impls!(
+        check_rate_limited_and_update_skips_limits_with_unresolved_variables
+    );
+    test_with_all_storage_impls!(check_rate_limited_and_update_updates_all_matching_limits);
     test_with_all_storage_impls!(get_counters);
     test_with_all_storage_impls!(get_counters_returns_empty_when_no_limits_in_namespace);
     test_with_all_storage_impls!(get_counters_returns_empty_when_no_counters_in_namespace);
@@ -1012,7 +1019,7 @@ mod test {
         use limitador::errors::LimitadorError;
         use limitador::limit::EvaluationError;
 
-        for condition in ["there.not == 42", "42", "1 / 0 == 0"] {
+        for condition in ["there.not == 42", "[42][0]", "1 / 0 == 0"] {
             let namespace = "condition_errors";
             let limit = Limit::new(
                 namespace,
@@ -1031,7 +1038,7 @@ mod test {
             ] {
                 match result {
                     Err(LimitadorError::InterpreterError(error)) => match (condition, error) {
-                        ("42", EvaluationError::UnexpectedValueType(_))
+                        ("[42][0]", EvaluationError::UnexpectedValueType(_))
                         | (
                             "there.not == 42",
                             EvaluationError::ExecutionError(cel::ExecutionError::NoSuchOverload(_)),
@@ -1046,6 +1053,70 @@ mod test {
                 }
             }
             limiter.delete_limits(namespace).await.unwrap();
+        }
+    }
+
+    async fn requests_with_evaluation_errors_in_later_expressions_can_be_skipped(
+        rate_limiter: &mut TestsLimiter,
+    ) {
+        use limitador::errors::LimitadorError;
+
+        let failing_limits = [
+            (vec!["(method == 'GET')", "int(user) > 1"], vec!["user"]),
+            (vec![], vec!["({'GET': 'read'}[method])", "int(user)"]),
+        ];
+        for (i, (conditions, variables)) in failing_limits.iter().enumerate() {
+            let namespace = format!("evaluation_errors_{i}");
+            let namespace = namespace.as_str();
+            let per_user = Limit::new(
+                namespace,
+                1,
+                60,
+                Vec::default(),
+                vec!["user".try_into().expect("failed parsing!")],
+            );
+            rate_limiter.add_limit(&per_user).await;
+            rate_limiter
+                .add_limit(&Limit::new(
+                    namespace,
+                    5,
+                    60,
+                    conditions
+                        .iter()
+                        .map(|condition| (*condition).try_into().expect("failed parsing!")),
+                    variables
+                        .iter()
+                        .map(|variable| (*variable).try_into().expect("failed parsing!")),
+                ))
+                .await;
+
+            assert!(
+                matches!(
+                    rate_limiter
+                        .check_rate_limited_and_update(namespace, &request("carol", "GET"), 1)
+                        .await,
+                    Err(LimitadorError::InterpreterError(_))
+                ),
+                "{conditions:?} {variables:?}: carol's GET reaches `int(user)`, which fails"
+            );
+
+            let post = rate_limiter
+                .check_rate_limited_and_update(namespace, &request("carol", "POST"), 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                post.counters.iter().map(Counter::limit).collect::<Vec<_>>(),
+                [&per_user],
+                "{conditions:?} {variables:?}: only the per-user limit counts carol's POST"
+            );
+            assert!(
+                !post.limited,
+                "{conditions:?} {variables:?}: the failed GET left the per-user counter untouched"
+            );
+            assert!(
+                is_limited(rate_limiter, namespace, &request("carol", "POST")).await,
+                "{conditions:?} {variables:?}: the per-user limit of 1 counted carol's first POST"
+            );
         }
     }
 
@@ -1193,6 +1264,130 @@ mod test {
                 .unwrap()
                 .limited
         );
+    }
+
+    async fn check_rate_limited_and_update_skips_limits_with_unresolved_variables(
+        rate_limiter: &mut TestsLimiter,
+    ) {
+        let namespace = "unresolved_variables";
+        let per_user = Limit::new(
+            namespace,
+            2,
+            60,
+            Vec::default(),
+            vec!["user".try_into().expect("failed parsing!")],
+        );
+        let per_gold_user = Limit::new(
+            namespace,
+            1,
+            60,
+            vec!["method == 'GET'".try_into().expect("failed parsing!")],
+            vec![
+                "user".try_into().expect("failed parsing!"),
+                "{'alice': 'gold'}[user]"
+                    .try_into()
+                    .expect("failed parsing!"),
+            ],
+        );
+        rate_limiter.add_limit(&per_user).await;
+        rate_limiter.add_limit(&per_gold_user).await;
+
+        let result = rate_limiter
+            .check_rate_limited_and_update(namespace, &request("carol", "GET"), 1)
+            .await
+            .unwrap();
+        assert!(!result.limited);
+        assert_eq!(
+            result
+                .counters
+                .iter()
+                .map(Counter::limit)
+                .collect::<Vec<_>>(),
+            [&per_user],
+            "only the per-user limit applies to carol, whose plan doesn't resolve"
+        );
+        assert!(
+            !is_limited(rate_limiter, namespace, &request("carol", "GET")).await,
+            "the per-gold-user limit of 1 never counts carol"
+        );
+        assert!(
+            is_limited(rate_limiter, namespace, &request("carol", "GET")).await,
+            "the per-user limit still counts carol"
+        );
+
+        assert!(!is_limited(rate_limiter, namespace, &request("alice", "GET")).await);
+        assert!(
+            is_limited(rate_limiter, namespace, &request("alice", "GET")).await,
+            "the per-gold-user limit counts alice, whose plan resolves"
+        );
+    }
+
+    async fn check_rate_limited_and_update_updates_all_matching_limits(
+        rate_limiter: &mut TestsLimiter,
+    ) {
+        let namespace = "all_matching_limits";
+        rate_limiter
+            .add_limit(&Limit::new(
+                namespace,
+                3,
+                60,
+                Vec::default(),
+                vec!["user".try_into().expect("failed parsing!")],
+            ))
+            .await;
+        rate_limiter
+            .add_limit(&Limit::new(
+                namespace,
+                1,
+                60,
+                vec!["method == 'POST'".try_into().expect("failed parsing!")],
+                vec!["user".try_into().expect("failed parsing!")],
+            ))
+            .await;
+
+        let result = rate_limiter
+            .check_rate_limited_and_update(namespace, &request("carol", "POST"), 1)
+            .await
+            .unwrap();
+        assert!(!result.limited);
+        let mut remaining: Vec<_> = result.counters.iter().map(Counter::remaining).collect();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            [Some(0), Some(2)],
+            "the POST counted on both limits"
+        );
+
+        assert!(
+            is_limited(rate_limiter, namespace, &request("carol", "POST")).await,
+            "the per-user POST limit of 1 is spent"
+        );
+        for _ in 0..2 {
+            assert!(
+                !is_limited(rate_limiter, namespace, &request("carol", "GET")).await,
+                "the denied POST didn't count on the per-user limit"
+            );
+        }
+        assert!(
+            is_limited(rate_limiter, namespace, &request("carol", "GET")).await,
+            "one POST and two GETs spent the per-user limit of 3"
+        );
+    }
+
+    fn request(user: &str, method: &str) -> Context<'static> {
+        HashMap::from([
+            ("user".to_string(), user.to_string()),
+            ("method".to_string(), method.to_string()),
+        ])
+        .into()
+    }
+
+    async fn is_limited(rate_limiter: &TestsLimiter, namespace: &str, ctx: &Context<'_>) -> bool {
+        rate_limiter
+            .check_rate_limited_and_update(namespace, ctx, 1)
+            .await
+            .unwrap()
+            .limited
     }
 
     async fn get_counters(rate_limiter: &mut TestsLimiter) {
