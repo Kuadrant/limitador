@@ -1,5 +1,5 @@
 use crate::counter::Counter;
-use crate::storage::atomic_expiring_value::AtomicExpiringValue;
+use crate::storage::atomic_expiring_value::{saturating_fetch_add, AtomicExpiringValue};
 use crate::storage::redis::DEFAULT_MAX_CACHED_COUNTERS;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
@@ -48,7 +48,9 @@ impl CachedCounterValue {
         if new_val > max_value {
             histogram!("counter_overshoot").record((new_val - max_value) as f64);
         }
-        self.initial_value.fetch_add(delta, Ordering::SeqCst);
+        // Saturating like the value above: a wrapped `initial_value` would make
+        // `pending_writes` compute a bogus (potentially huge) number of writes to flush.
+        saturating_fetch_add(&self.initial_value, delta);
         self.from_authority.store(true, Ordering::Release);
     }
 
@@ -550,6 +552,36 @@ mod tests {
             value.delta(&counter, 15);
             assert_eq!(value.hits(&counter), 15);
             assert_eq!(value.remaining(&counter), 0);
+        }
+
+        // A large delta must saturate the cached value (and the `initial_value` it is
+        // measured against) at `u64::MAX`, never wrap back to a low number that
+        // reopens budget.
+        #[test]
+        fn delta_saturates_instead_of_wrapping() {
+            let counter = test_counter(u64::MAX, None);
+            let value = CachedCounterValue::from_authority(&counter, u64::MAX - 5);
+            assert_eq!(value.delta(&counter, 10), u64::MAX);
+            assert_eq!(value.hits(&counter), u64::MAX);
+            assert_eq!(value.remaining(&counter), 0);
+            // The wrap must not corrupt the pending-writes bookkeeping either: saturation
+            // absorbed 5 of the 10 local writes, so exactly the remaining 5 are pending -
+            // not a wrapped-around huge amount.
+            assert_eq!(value.pending_writes(), Ok(5));
+        }
+
+        #[test]
+        fn add_from_authority_saturates_instead_of_wrapping() {
+            let counter = test_counter(u64::MAX, None);
+            let value = CachedCounterValue::from_authority(&counter, 0);
+            value.add_from_authority(
+                u64::MAX - 2,
+                SystemTime::now().add(Duration::from_secs(1)),
+                counter.max_value(),
+            );
+            assert_eq!(value.hits(&counter), u64::MAX - 2);
+            value.delta(&counter, 5);
+            assert_eq!(value.hits(&counter), u64::MAX);
         }
     }
 

@@ -112,8 +112,9 @@ impl LocalReservationRegistry {
                     .entries
                     .iter()
                     .filter(|e| e.is_live_at(now))
-                    .map(|e| e.amount())
-                    .sum()
+                    // Saturating: held amounts must never wrap the sum back to a low
+                    // number.
+                    .fold(0u64, |acc, e| acc.saturating_add(e.amount()))
             })
             .unwrap_or_default()
     }
@@ -140,7 +141,11 @@ impl LocalReservationRegistry {
             let outstanding = self.outstanding(counter, now);
             outstanding_by_counter.push(outstanding);
 
-            let total = value + outstanding + request.check_amount;
+            // Saturating: a large value/outstanding/check_amount must read as
+            // "limited", not wrap the sum back below `max_value`.
+            let total = value
+                .saturating_add(outstanding)
+                .saturating_add(request.check_amount);
             if first_limited.is_none() && total > counter.max_value() {
                 first_limited = Some(Authorization::Limited(
                     counter.limit().name().map(|n| n.to_owned()),
@@ -166,9 +171,11 @@ impl LocalReservationRegistry {
             let expires_at = std::cmp::min(now + request.ttl, now + *window_ttl);
             expires_at_by_counter.push(expires_at);
 
-            let remaining = counter
-                .max_value()
-                .checked_sub(value + outstanding + granted_hold);
+            let remaining = counter.max_value().checked_sub(
+                value
+                    .saturating_add(*outstanding)
+                    .saturating_add(granted_hold),
+            );
             counter.set_remaining(remaining.unwrap_or_default());
             counter.set_expires_in(*window_ttl);
         }
@@ -307,5 +314,33 @@ mod tests {
             },
         );
         assert!(matches!(auth2, Authorization::Ok));
+    }
+
+    // A counter already holding a huge value (e.g. saturated by a previous huge delta)
+    // must read as "limited", not wrap `value + outstanding + check_amount` back below
+    // `max_value` and reopen budget.
+    #[test]
+    fn reserve_saturates_admission_arithmetic_instead_of_wrapping() {
+        let registry = LocalReservationRegistry::new(10);
+        let now = SystemTime::now();
+        let window_ttl = Duration::from_secs(60);
+
+        let mut counters = [counter(100)];
+        let auth = registry.reserve(
+            &mut counters,
+            &[(u64::MAX, window_ttl)],
+            ReservationRequest {
+                reservation_id: &ReservationId::new(),
+                check_amount: 1,
+                hold_amount: 1,
+                ttl: window_ttl,
+                now,
+            },
+        );
+        assert!(
+            matches!(auth, Authorization::Limited(_)),
+            "a saturated counter must deny, not wrap u64::MAX + 1 back to 0 and admit"
+        );
+        assert_eq!(counters[0].remaining(), Some(0));
     }
 }
