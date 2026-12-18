@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 mod cel;
 
 pub use cel::{Context, Expression, Predicate};
-pub use cel::{EvaluationError, ParseError};
+pub use cel::{EvaluationError, ParseError, ParseErrorKind};
 
 #[derive(Debug, Hash, Eq, PartialEq, Clone, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Namespace(String);
@@ -137,6 +137,8 @@ impl Limit {
         let mut map = BTreeMap::new();
         for variable in &self.variables {
             let name = variable.source().into();
+            // a whole limit is immediately skipped if one of its variables can't be resolved,
+            // not waiting for other limit expressions to evaluate
             match variable.eval(ctx)? {
                 None => return Ok(None),
                 Some(value) => {

@@ -1,12 +1,15 @@
 use crate::limit::Limit;
 use cel::objects::Key;
 use cel::{ExecutionError, Value};
-pub use errors::{EvaluationError, ParseError};
+pub use errors::{EvaluationError, ParseError, ParseErrorKind};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
+use validate::{resolves_to_boolean, unknown_reference};
+
+mod validate;
 
 static CEL_ENV: LazyLock<Arc<cel::Env>> = LazyLock::new(|| {
     let mut env = cel::Env::stdlib();
@@ -49,31 +52,59 @@ pub(super) mod errors {
     }
 
     #[derive(Debug)]
+    #[non_exhaustive]
+    pub enum ParseErrorKind {
+        Syntax(cel::ParseErrors),
+        UnknownFunction(String),
+        UnknownType(String),
+        NotABoolean,
+    }
+
+    impl Display for ParseErrorKind {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ParseErrorKind::Syntax(err) => err.fmt(f),
+                ParseErrorKind::UnknownFunction(name) => {
+                    write!(f, "no function or macro matches the call to `{name}`")
+                }
+                ParseErrorKind::UnknownType(name) => write!(f, "unknown type `{name}`"),
+                ParseErrorKind::NotABoolean => write!(f, "a condition must evaluate to a bool"),
+            }
+        }
+    }
+
+    impl From<cel::ParseErrors> for ParseErrorKind {
+        fn from(errors: cel::ParseErrors) -> Self {
+            ParseErrorKind::Syntax(errors)
+        }
+    }
+
+    #[derive(Debug)]
     pub struct ParseError {
         input: String,
-        source: Box<dyn Error + 'static + Send + Sync>,
+        kind: ParseErrorKind,
     }
 
     impl ParseError {
-        pub fn from(source: cel::ParseErrors, input: String) -> Self {
+        pub fn from(kind: impl Into<ParseErrorKind>, input: String) -> Self {
             Self {
                 input,
-                source: Box::new(source),
+                kind: kind.into(),
             }
+        }
+
+        pub fn kind(&self) -> &ParseErrorKind {
+            &self.kind
         }
     }
 
     impl Display for ParseError {
         fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            write!(f, "couldn't parse {}: {}", self.input, self.source)
+            write!(f, "couldn't parse {}: {}", self.input, self.kind)
         }
     }
 
-    impl Error for ParseError {
-        fn source(&self) -> Option<&(dyn Error + 'static)> {
-            Some(self.source.as_ref())
-        }
-    }
+    impl Error for ParseError {}
 
     impl From<ExecutionError> for EvaluationError {
         fn from(err: ExecutionError) -> Self {
@@ -177,7 +208,10 @@ impl Expression {
         let source = source.to_string();
         let parser = CEL_ENV.parser();
         match parser.parse(&source) {
-            Ok(expression) => Ok(Self { source, expression }),
+            Ok(expression) => match unknown_reference(&expression) {
+                Some(kind) => Err(ParseError::from(kind, source)),
+                None => Ok(Self { source, expression }),
+            },
             Err(err) => Err(ParseError::from(err, source)),
         }
     }
@@ -316,16 +350,25 @@ pub struct Predicate {
 
 impl Predicate {
     pub fn parse<T: ToString>(source: T) -> Result<Self, ParseError> {
-        Expression::parse(source).map(|e| Self {
-            variables: e
+        let source = source.to_string();
+        let expression = Expression::parse(source.as_str())?;
+        if !resolves_to_boolean(&expression.expression) {
+            return Err(ParseError::from(ParseErrorKind::NotABoolean, source));
+        }
+        Ok(Self {
+            variables: expression
                 .expression
                 .references()
                 .variables()
                 .into_iter()
                 .map(String::from)
                 .collect(),
-            expression: e,
+            expression,
         })
+    }
+
+    pub fn variables(&self) -> Vec<String> {
+        self.variables.iter().cloned().collect()
     }
 
     pub fn test(&self, ctx: &Context) -> Result<bool, EvaluationError> {
@@ -399,7 +442,7 @@ impl From<Predicate> for String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Context, EvaluationError, ExecutionError, Expression, Predicate};
+    use super::{Context, EvaluationError, ExecutionError, Expression, ParseErrorKind, Predicate};
     use std::collections::HashMap;
 
     #[test]
@@ -472,7 +515,7 @@ mod tests {
     fn parse_error_preserves_source() {
         let err = Expression::parse("1 +").expect_err("invalid expression should not parse");
         assert!(err.to_string().starts_with("couldn't parse 1 +:"));
-        assert!(std::error::Error::source(&err).is_some());
+        assert!(matches!(err.kind(), ParseErrorKind::Syntax(_)));
     }
 
     #[test]
@@ -528,7 +571,7 @@ mod tests {
 
     #[test]
     fn unexpected_value_predicate() {
-        let pred = Predicate::parse("42").expect("failed to parse");
+        let pred = Predicate::parse("[42][0]").expect("failed to parse");
         assert_eq!(
             pred.test(&ctx()).map_err(|e| format!("{e}")),
             Err("unexpected value of type integer: `42`".to_string())
