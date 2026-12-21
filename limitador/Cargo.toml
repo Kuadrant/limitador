@@ -15,7 +15,7 @@ edition = "2021"
 [features]
 default = ["disk_storage", "redis_storage"]
 disk_storage = ["rocksdb"]
-distributed_storage = ["tokio", "tokio-stream", "h2", "base64", "tonic", "prost"]
+distributed_storage = ["tokio", "tokio-stream", "h2", "base64", "tonic", "prost", "dep:tonic-build"]
 redis_storage = ["redis", "r2d2", "tokio", "dep:rustls"]
 
 [dependencies]
@@ -73,7 +73,7 @@ tokio = { version = "1", features = [
 ] }
 
 [build-dependencies]
-tonic-build = "0.12"
+tonic-build = { version = "0.12", optional = true }
 
 [[bench]]
 name = "bench"
