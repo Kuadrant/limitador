@@ -27,7 +27,7 @@ impl CounterStorage for InMemoryStorage {
                 .map(|c| c.value())
                 .unwrap_or_default()
         } else {
-            let limits_by_namespace = self.simple_limits.read().unwrap();
+            let limits_by_namespace = self.simple_limits.read().expect("lock poisoned");
             limits_by_namespace
                 .get(counter.limit())
                 .map(|c| c.value())
@@ -40,7 +40,7 @@ impl CounterStorage for InMemoryStorage {
     #[tracing::instrument(skip_all)]
     fn add_counter(&self, limit: &Limit) -> Result<(), StorageErr> {
         if limit.variables().is_empty() {
-            let mut limits_by_namespace = self.simple_limits.write().unwrap();
+            let mut limits_by_namespace = self.simple_limits.write().expect("lock poisoned");
             limits_by_namespace.entry(limit.clone()).or_default();
         }
         Ok(())
@@ -48,7 +48,7 @@ impl CounterStorage for InMemoryStorage {
 
     #[tracing::instrument(skip_all)]
     fn update_counter(&self, counter: &Counter, delta: u64) -> Result<(), StorageErr> {
-        let mut counters = self.simple_limits.write().unwrap();
+        let mut counters = self.simple_limits.write().expect("lock poisoned");
         let now = SystemTime::now();
         if counter.is_qualified() {
             let value = match self.qualified_counters.get(counter) {
@@ -83,7 +83,7 @@ impl CounterStorage for InMemoryStorage {
         delta: u64,
     ) -> Result<Authorization, StorageErr> {
         let now = SystemTime::now();
-        let limits_by_namespace = self.simple_limits.read().unwrap();
+        let limits_by_namespace = self.simple_limits.read().expect("lock poisoned");
         let mut first_limited = None;
 
         // Keep a handle to every counter's value so, if admitted, we can apply `delta` atomically
@@ -181,7 +181,11 @@ impl CounterStorage for InMemoryStorage {
                         .saturating_sub(expiring_value.value()),
                 );
                 counter_with_val.set_expires_in(expiring_value.ttl());
-                if counter_with_val.expires_in().unwrap() > Duration::ZERO {
+                if counter_with_val
+                    .expires_in()
+                    .expect("expires_in was just set")
+                    > Duration::ZERO
+                {
                     res.insert(counter_with_val);
                 }
             }
@@ -197,7 +201,11 @@ impl CounterStorage for InMemoryStorage {
                         .saturating_sub(expiring_value.value()),
                 );
                 counter_with_val.set_expires_in(expiring_value.ttl());
-                if counter_with_val.expires_in().unwrap() > Duration::ZERO {
+                if counter_with_val
+                    .expires_in()
+                    .expect("expires_in was just set")
+                    > Duration::ZERO
+                {
                     res.insert(counter_with_val);
                 }
             }
@@ -216,7 +224,7 @@ impl CounterStorage for InMemoryStorage {
 
     #[tracing::instrument(skip_all)]
     fn clear(&self) -> Result<(), StorageErr> {
-        self.simple_limits.write().unwrap().clear();
+        self.simple_limits.write().expect("lock poisoned").clear();
         Ok(())
     }
 
@@ -274,7 +282,7 @@ impl InMemoryStorage {
     /// within their limit. Never mutates any stored value. (`check_and_update` has its own
     /// single-pass implementation that annotates and persists under one lock.)
     fn evaluate(&self, counters: &mut [Counter], delta: u64) -> Authorization {
-        let limits_by_namespace = self.simple_limits.read().unwrap();
+        let limits_by_namespace = self.simple_limits.read().expect("lock poisoned");
         let mut first_limited = None;
 
         let mut record = |counter: &mut Counter, value: u64, ttl: Duration| {
@@ -328,13 +336,13 @@ impl InMemoryStorage {
     ) -> HashMap<Counter, AtomicExpiringValue> {
         let mut res: HashMap<Counter, AtomicExpiringValue> = HashMap::new();
 
-        for (limit, counter) in self.simple_limits.read().unwrap().iter() {
+        for (limit, counter) in self.simple_limits.read().expect("lock poisoned").iter() {
             if limit.namespace() == namespace {
                 res.insert(
                     // todo fixme
                     Counter::new(limit.clone(), &Context::default())
-                        .unwrap()
-                        .unwrap(),
+                        .expect("failed to construct counter from stored limit")
+                        .expect("stored limit did not produce a counter"),
                     counter.clone(),
                 );
             }
@@ -351,7 +359,10 @@ impl InMemoryStorage {
 
     fn delete_counters_of_limit(&self, limit: &Limit) {
         if limit.variables().is_empty() {
-            self.simple_limits.write().unwrap().remove(limit);
+            self.simple_limits
+                .write()
+                .expect("lock poisoned")
+                .remove(limit);
         } else {
             let l = limit.clone();
             if let Err(PredicateError::InvalidationClosuresDisabled) = self
@@ -382,7 +393,7 @@ impl InMemoryStorage {
             let current = value.update(0, counter.window(), now);
             (current, value.ttl())
         } else {
-            let mut counters = self.simple_limits.write().unwrap();
+            let mut counters = self.simple_limits.write().expect("lock poisoned");
             let value = counters
                 .entry(counter.limit().clone())
                 .or_insert_with(|| AtomicExpiringValue::new(0, now + counter.window()));
@@ -399,6 +410,7 @@ impl Default for InMemoryStorage {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

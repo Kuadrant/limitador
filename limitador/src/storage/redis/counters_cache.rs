@@ -178,7 +178,10 @@ impl Batcher {
                 Entry::Occupied(needs_merge) => {
                     let arc = needs_merge.get();
                     if !Arc::ptr_eq(arc, &value) {
-                        arc.delta(&counter, value.pending_writes().unwrap());
+                        arc.delta(
+                            &counter,
+                            value.pending_writes().expect("pending_writes must be set"),
+                        );
                     }
                     break;
                 }
@@ -195,7 +198,9 @@ impl Batcher {
             // Keep the capacity future queued when an insertion wakes us.
             select! {
                 biased;
-                permit_result = &mut capacity => permit = Some(permit_result.unwrap()),
+                permit_result = &mut capacity => permit = Some(
+                    permit_result.expect("semaphore closed unexpectedly"),
+                ),
                 _ = inserted => {}
             }
         }
@@ -226,7 +231,11 @@ impl Batcher {
                 }
                 let mut result = HashMap::new();
                 for counter in &batch {
-                    let value = self.updates.get(counter).unwrap().clone();
+                    let value = self
+                        .updates
+                        .get(counter)
+                        .expect("counter must exist in updates after iteration")
+                        .clone();
                     result.insert(counter.clone(), value);
                 }
                 histogram!("batcher_flush_size").record(result.len() as f64);
@@ -408,6 +417,7 @@ impl CountersCacheBuilder {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use std::collections::HashMap;
     use std::ops::Add;

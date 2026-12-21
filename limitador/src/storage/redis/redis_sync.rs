@@ -161,7 +161,7 @@ impl CounterStorage for RedisStorage {
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .expect("system time before Unix epoch")
             .as_millis() as i64;
 
         let script = redis::Script::new(SCRIPT_RESERVE);
@@ -286,10 +286,12 @@ impl From<::r2d2::Error> for StorageErr {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 #[path = "../../../tests/support/blocking_redis.rs"]
 mod blocking_redis;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod test {
     use crate::counter::Counter;
     use crate::limit::{Context, Expression, Limit};
