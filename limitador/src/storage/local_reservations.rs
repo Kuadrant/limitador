@@ -75,7 +75,7 @@ impl Expiry<Counter, Entry> for ReservationExpiry {
         value: &Entry,
         _created_at: Instant,
     ) -> Option<Duration> {
-        Some(value.read().unwrap().window_ttl)
+        Some(value.read().expect("lock poisoned").window_ttl)
     }
 
     // Mutating through the `RwLock` alone doesn't notify the cache of anything; `reserve`
@@ -88,7 +88,7 @@ impl Expiry<Counter, Entry> for ReservationExpiry {
         _updated_at: Instant,
         _duration_until_expiry: Option<Duration>,
     ) -> Option<Duration> {
-        Some(value.read().unwrap().window_ttl)
+        Some(value.read().expect("lock poisoned").window_ttl)
     }
 }
 
@@ -108,7 +108,7 @@ impl LocalReservationRegistry {
             .map(|entry| {
                 entry
                     .read()
-                    .unwrap()
+                    .expect("lock poisoned")
                     .entries
                     .iter()
                     .filter(|e| e.is_live_at(now))
@@ -129,7 +129,7 @@ impl LocalReservationRegistry {
         debug_assert!(request.hold_amount <= request.check_amount);
 
         // Held for the whole check-then-write sequence below - see `admission_lock`'s docs.
-        let _admission_guard = self.admission_lock.lock().unwrap();
+        let _admission_guard = self.admission_lock.lock().expect("lock poisoned");
 
         let now = request.now;
         let mut first_limited = None;
@@ -195,7 +195,7 @@ impl LocalReservationRegistry {
                 }))
             });
             {
-                let mut guard = entry.write().unwrap();
+                let mut guard = entry.write().expect("lock poisoned");
                 guard.window_ttl = *window_ttl;
                 guard.entries.retain(|e| e.is_live_at(now));
                 guard.entries.push(ReservationEntry::new(
@@ -217,13 +217,13 @@ impl LocalReservationRegistry {
     // writing back our now-stale captured `Arc` would silently discard whatever
     // concurrently-admitted, still-live reservation that fresh `Arc` holds.
     pub(crate) fn release(&self, counters: &[Counter], reservation_id: &ReservationId) -> bool {
-        let _admission_guard = self.admission_lock.lock().unwrap();
+        let _admission_guard = self.admission_lock.lock().expect("lock poisoned");
 
         let mut released = false;
         for counter in counters {
             if let Some(entry) = self.entries.get(counter) {
                 let now_empty = {
-                    let mut guard = entry.write().unwrap();
+                    let mut guard = entry.write().expect("lock poisoned");
                     let before = guard.entries.len();
                     guard
                         .entries
@@ -248,6 +248,7 @@ impl LocalReservationRegistry {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::limit::{Context, Limit};

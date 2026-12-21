@@ -217,7 +217,7 @@ impl AsyncCounterStorage for AsyncRedisStorage {
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .expect("system time before Unix epoch")
             .as_millis() as i64;
 
         let script = redis::Script::new(SCRIPT_RESERVE);
@@ -427,6 +427,7 @@ impl AsyncRedisStorage {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 pub(super) async fn test_provider(url: &str) -> Arc<redis::aio::ConnectionManager> {
     let config = redis::aio::ConnectionManagerConfig::default()
         .set_connection_timeout(None)
@@ -440,6 +441,7 @@ pub(super) async fn test_provider(url: &str) -> Arc<redis::aio::ConnectionManage
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::test_provider;
     use crate::counter::Counter;

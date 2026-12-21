@@ -201,7 +201,7 @@
 //! more performant.
 //!
 
-#![deny(clippy::all, clippy::cargo)]
+#![deny(clippy::all, clippy::cargo, clippy::unwrap_used)]
 // TODO this needs review to reduce the bloat pulled in by dependencies
 #![allow(clippy::multiple_crate_versions)]
 
@@ -984,6 +984,7 @@ fn classify_limits_by_namespace(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod test {
     use crate::limit::{Context, Expression, Limit};
     use crate::reservation::ReservationLimits;

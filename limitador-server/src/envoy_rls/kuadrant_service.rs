@@ -144,7 +144,8 @@ impl RateLimitService for KuadrantService {
             return Err(status_from_error(&e));
         }
 
-        let mut rate_limited_resp = rate_limited_resp.unwrap();
+        let mut rate_limited_resp =
+            rate_limited_resp.expect("rate_limited_resp must be Ok after error check");
         span.record("ratelimit.limited", rate_limited_resp.limited);
         if let Some(ref name) = rate_limited_resp.limit_name {
             span.record("ratelimit.limit_name", name.as_str());
@@ -297,7 +298,7 @@ impl RateLimitService for KuadrantService {
             return Err(status_from_error(&e));
         }
 
-        let mut reserve_resp = reserve_resp.unwrap();
+        let mut reserve_resp = reserve_resp.expect("reserve_resp must be Ok after error check");
         span.record("ratelimit.limited", reserve_resp.limited);
         if let Some(ref name) = reserve_resp.limit_name {
             span.record("ratelimit.limit_name", name.as_str());
@@ -380,7 +381,7 @@ impl RateLimitService for KuadrantService {
             return Err(status_from_error(&e));
         }
 
-        let commit_resp = commit_resp.unwrap();
+        let commit_resp = commit_resp.expect("commit_resp must be Ok after error check");
         self.metrics.incr_report_calls(&namespace, &ctx);
         self.metrics
             .incr_authorized_hits(&namespace, &ctx, req.actual_amount);
@@ -392,6 +393,7 @@ impl RateLimitService for KuadrantService {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     mod check_rate_limit {
         use tonic::IntoRequest;
