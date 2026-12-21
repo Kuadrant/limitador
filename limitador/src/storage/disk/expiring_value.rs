@@ -32,7 +32,9 @@ impl ExpiringValue {
             self.expiry
         };
 
-        let value = self.value_at(now) + delta;
+        // Saturating: a large delta must never wrap the stored value back to a low
+        // number, which would make the budget appear empty again.
+        let value = self.value_at(now).saturating_add(delta);
         Self { value, expiry }
     }
 
@@ -40,7 +42,9 @@ impl ExpiringValue {
     pub fn merge(self, other: ExpiringValue, now: SystemTime) -> Self {
         if self.expiry > now {
             ExpiringValue {
-                value: self.value + other.value,
+                // Saturating for the same reason as `update` above: `other` carries a
+                // pending delta, so this sum is the persisted value.
+                value: self.value.saturating_add(other.value),
                 expiry: self.expiry,
             }
         } else {
@@ -148,6 +152,27 @@ mod tests {
         assert_eq!(val.ttl(), Duration::ZERO);
         let val = val.update(3, Duration::from_secs(10), now);
         assert_eq!(val.value_at(now - Duration::from_secs(1)), 3);
+    }
+
+    // A large delta must saturate the persisted value at `u64::MAX`, never wrap it
+    // back to a low number that reopens budget.
+    #[test]
+    fn update_saturates_instead_of_wrapping() {
+        let now = SystemTime::now();
+        let val = ExpiringValue::new(u64::MAX - 1, now + Duration::from_secs(1)).update(
+            3,
+            Duration::from_secs(10),
+            now,
+        );
+        assert_eq!(val.value_at(now), u64::MAX);
+    }
+
+    #[test]
+    fn merge_saturates_instead_of_wrapping() {
+        let now = SystemTime::now();
+        let val = ExpiringValue::new(u64::MAX - 1, now + Duration::from_secs(10))
+            .merge(ExpiringValue::new(3, now + Duration::from_secs(10)), now);
+        assert_eq!(val.value_at(now), u64::MAX);
     }
 
     #[test]
